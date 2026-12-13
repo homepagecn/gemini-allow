@@ -73,6 +73,36 @@ let denyWords = [
     "密码", "Password", "Keychain", "钥匙串", "设置", "Settings"
 ]
 
+// 新版不再把快捷键读进 AXDescription。沿用配置中的动作范围，避免重新启用用户删掉的动作。
+let shortActions = ["允许", "允许一次", "继续", "Allow", "Allow once", "Continue"]
+let shortcutSuffixes = ["，键盘快捷键为 Command Return", ", keyboard shortcut Command Return"]
+let configuredActions = Set(shortActions.filter { action in
+    allowNeedles.contains(action) || shortcutSuffixes.contains { allowNeedles.contains(action + $0) }
+})
+let legacyNeedles = allowNeedles.filter { !shortActions.contains($0) }
+
+func buttonName(_ el: AXUIElement) -> String {
+    let title = str(el, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+    return title.isEmpty ? str(el, "AXDescription").trimmingCharacters(in: .whitespacesAndNewlines) : title
+}
+
+func isApprovalButton(_ el: AXUIElement, name: String, siblings: [AXUIElement]) -> Bool {
+    let isShort = configuredActions.contains(name)
+    guard isShort || legacyNeedles.contains(where: { name.contains($0) }),
+          !denyWords.contains(where: { name.localizedCaseInsensitiveContains($0) }),
+          (attr(el, "AXEnabled") as? Bool) != false else { return false }
+    if !isShort { return true }
+
+    // Gemini 也会把 Markdown 正文暴露为 AXButton。短标签必须与标识、同一容器里的拒绝按钮同时吻合。
+    guard str(el, "AXIdentifier") == "tab_stop_" + name else { return false }
+    return siblings.contains { peer in
+        let id = str(peer, "AXIdentifier")
+        guard ["tab_stop_拒绝", "tab_stop_Deny", "tab_stop_Reject"].contains(id),
+              str(peer, "AXRole") == "AXButton" else { return false }
+        return id == "tab_stop_" + buttonName(peer)
+    }
+}
+
 let fmt = ISO8601DateFormatter()
 func rotateLogIfNeeded() {
     guard let attrs = try? FileManager.default.attributesOfItem(atPath: logPath),
@@ -149,7 +179,7 @@ func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
     var result = WindowScan()
     var visited = 0
 
-    func visit(_ el: AXUIElement, _ depth: Int, _ outlineBounds: CGRect?) {
+    func visit(_ el: AXUIElement, _ depth: Int, _ outlineBounds: CGRect?, siblings: [AXUIElement]) {
         if depth > 50 || visited >= 8000 { return }
         visited += 1
         let role = str(el, "AXRole")
@@ -165,7 +195,7 @@ func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
             if let kids = attr(el, "AXChildren") as? [AXUIElement] {
                 for k in kids.prefix(2500) {
                     if visited >= 8000 { break }
-                    visit(k, depth + 1, bounds)
+                    visit(k, depth + 1, bounds, siblings: kids)
                 }
             }
             return
@@ -180,13 +210,10 @@ func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
         }
 
         if role == "AXButton" {
-            let title = str(el, "AXTitle")
-            let name = title.isEmpty ? str(el, "AXDescription") : title
-            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                if allowNeedles.contains(where: { trimmed.contains($0) }),
-                   !denyWords.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) {
-                    result.allowButtons.append((el, trimmed))
+            let name = buttonName(el)
+            if !name.isEmpty {
+                if isApprovalButton(el, name: name, siblings: siblings) {
+                    result.allowButtons.append((el, name))
                 } else if collectFlags, flagNeedles.contains(where: { name.contains($0) }) {
                     if let p = point(el), let s = size(el), s.width > 0, s.height > 0 {
                         result.flaggedSessions.append((el, name, p))
@@ -198,12 +225,12 @@ func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
         if let kids = attr(el, "AXChildren") as? [AXUIElement] {
             for k in kids.prefix(2500) {
                 if visited >= 8000 { break }
-                visit(k, depth + 1, outlineBounds)
+                visit(k, depth + 1, outlineBounds, siblings: kids)
             }
         }
     }
 
-    visit(root, 0, nil)
+    visit(root, 0, nil, siblings: [])
     return result
 }
 

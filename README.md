@@ -19,7 +19,7 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 
 ## 核心特性
 
-- 🎯 **精确过滤机制**：严格匹配 `允许，键盘快捷键为 Command Return` 后缀，并内置排除词列表（`拒绝`、`取消`、`删除`、`密码`、`Keychain` 等），彻底杜绝正文误触与高危操作。
+- 🎯 **按钮识别**：新版 Gemini 的“允许”按钮只提供短标签，需同时匹配 `tab_stop_允许` 标识和同一容器内的“拒绝”按钮。旧版仍按带快捷键的描述匹配。排除词只检查按钮文字，服务不会审核命令内容。
 - 🚩 **多会话自动跳转**：扫描 UI 树中带有「需要注意」标记的红色旗帜会话，优先处理当前会话，当前会话无待办时自动跳转至带旗会话并完成批准（具备冷却防抖，避免因用量限额导致的无效空跳）。
 - 🔕 **非侵入式执行**：纯通过 macOS Accessibility API 执行 `AXPress`，不移动鼠标指针、不抢夺系统焦点、不模拟键盘全局击键。
 - 🛡️ **持久化代码签名**：自动在本地登录钥匙串创建并配置专属自签名代码签名证书，固定 Designated Requirement。无论后续如何重编译或更新代码，辅助功能授权永久生效，绝不掉权。
@@ -104,8 +104,10 @@ cd gemini-allow
 
 ### 自定义配置 (`~/.gemini-allow.conf`)
 
+已有默认配置无需修改。可在弹窗出现时运行 `~/.local/bin/gemini-allow --probe` 只读检查匹配结果。探测不会暂停正在运行的后台服务。
+
 ```ini
-# 目标按钮匹配特征（支持 | 分隔多条，保留快捷键后缀避免误点正文）
+# 保留快捷键后缀以兼容旧版。新版会从这些配置项中提取对应动作，再校验按钮标识和同组拒绝按钮。
 ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return
 
 # 待办/异常会话标记
