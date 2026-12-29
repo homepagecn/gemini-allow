@@ -8,7 +8,17 @@
 ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return
 
 # 任务/会话列表项中表示"需要注意 / 待批准"的红色旗帜标记文本（AX 描述包含此词即视为带旗）。
-FLAG_NEEDLE=需要注意|Needs attention
+FLAG_NEEDLE=需要注意|Needs attention|需要處理
+
+# 仅自动批准当前这台电脑关联的任务（1=开启，0=关闭）。
+# 开启后若检测到会话关联了其他电脑/远程设备（顶栏远程设备徽章、输入栏远程设备芯片或设备断连横幅），将跳过点击并缓存跳过该带旗会话，防止跨设备确认报错。
+ONLY_CURRENT_COMPUTER=1
+
+# 当前电脑名称覆盖（可选；留空则自动读取系统 `scutil --get ComputerName`）。
+# COMPUTER_NAME=
+
+# 识别为其他电脑的带旗会话后，跳过不再跳转检查的静默时间（秒，默认 1800 即 30 分钟）。
+REMOTE_SKIP_SEC=1800
 
 # 自动跳转至带旗会话后若未发现允许按钮，针对该会话的起始冷却时间（秒，连续未命中会指数退避至上限 300s）。
 # 防止在用量限额、网络异常或等待用户输入的非批准状态下频繁来回切换会话。

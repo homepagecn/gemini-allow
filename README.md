@@ -20,11 +20,12 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 ## 核心特性
 
 - 🎯 **按钮识别**：新版 Gemini 的“允许”按钮只提供短标签，需同时匹配 `tab_stop_允许` 标识和同一容器内的“拒绝”按钮。旧版仍按带快捷键的描述匹配。排除词只检查按钮文字，服务不会审核命令内容。
+- 💻 **仅限本机任务保护**：自动获取当前 Mac 系统名称（`SCDynamicStoreCopyComputerName`），并识别会话顶栏远程设备徽章、任务栏设备状态、输入栏设备芯片及远程设备断连横幅。遇到非当前电脑的任务时拒绝点击「允许」并缓存屏蔽该带旗会话，防止多设备同账号下跨机误点导致任务出错。
 - 🚩 **多会话自动跳转**：扫描 UI 树中带有「需要注意」标记的红色旗帜会话，优先处理当前会话，当前会话无待办时自动跳转至带旗会话并完成批准（具备冷却防抖，避免因用量限额导致的无效空跳）。
 - 🔕 **非侵入式执行**：纯通过 macOS Accessibility API 执行 `AXPress`，不移动鼠标指针、不抢夺系统焦点、不模拟键盘全局击键。
 - 🛡️ **持久化代码签名**：自动在本地登录钥匙串创建并配置专属自签名代码签名证书，固定 Designated Requirement。无论后续如何重编译或更新代码，辅助功能授权永久生效，绝不掉权。
 - 📊 **SwiftBar 菜单栏插件**：实时显示监控状态（运行/暂停/离线）与今日自动点击次数，支持菜单一键暂停、恢复、重启服务与快速查阅日志。
-- ⚙️ **外部配置解耦**：匹配规则、会话重试间隔、心跳频率等均保存在 `~/.gemini-allow.conf`，热修改免重编译。
+- ⚙️ **外部配置解耦**：匹配规则、本机限制开关、会话重试间隔、心跳频率等均保存在 `~/.gemini-allow.conf`，热修改免重编译。
 
 ---
 
@@ -111,7 +112,16 @@ cd gemini-allow
 ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return
 
 # 待办/异常会话标记
-FLAG_NEEDLE=需要注意|Needs attention
+FLAG_NEEDLE=需要注意|Needs attention|需要處理
+
+# 仅自动批准当前这台电脑的任务（默认 1 开启）
+ONLY_CURRENT_COMPUTER=1
+
+# 可选覆盖当前电脑名称（默认留空，自动读取系统 ComputerName）
+# COMPUTER_NAME=
+
+# 识别为其他电脑的带旗会话后不再重复跳转的静默期（秒）
+REMOTE_SKIP_SEC=1800
 
 # 带旗会话起始冷却时间（秒，连续未命中会指数退避至上限 300s）
 SESSION_RETRY_SEC=60
