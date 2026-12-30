@@ -46,6 +46,7 @@ var remoteSkipSec = 1800
 var switchWaitMs = 800
 var heartbeatTicks = 25
 var onlyCurrentComputer = true
+var returnToPreviousSession = true
 var configuredComputerName = ""
 let confPath = home + "/.gemini-allow.conf"
 if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
@@ -65,6 +66,8 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
             case "HEARTBEAT_TICKS": if let n = Int(val), n > 0 { heartbeatTicks = n }
             case "ONLY_CURRENT_COMPUTER":
                 onlyCurrentComputer = !["0", "false", "no", "off"].contains(val.lowercased())
+            case "RETURN_TO_PREVIOUS_SESSION":
+                returnToPreviousSession = !["0", "false", "no", "off"].contains(val.lowercased())
             case "COMPUTER_NAME" where !val.isEmpty:
                 configuredComputerName = val
             default: break
@@ -234,6 +237,18 @@ let removeDeviceLabels: Set<String> = ["Remove device", "移除设备", "移除�
 let retryBannerLabels: Set<String> = ["Try again", "重试", "重試"]
 let unreachablePrefixes = ["Can’t reach ", "Can't reach ", "无法连接到", "無法連線至", "無法連接"]
 let selectedSessionPrefixes = ["Selected: ", "已选择：", "已選取：", "揀選咗："]
+let sessionBadgeSuffixes = [
+    "，进行中", "，需要注意", "，准备就绪", "，已就绪", "，需要處理", "，進行中",
+    ", In progress", ", Needs attention", ", Ready"
+]
+
+func baseSessionTitle(_ key: String) -> String {
+    for suffix in sessionBadgeSuffixes where key.hasSuffix(suffix) {
+        let base = String(key.dropLast(suffix.count)).trimmingCharacters(in: quoteTrimSet)
+        if !base.isEmpty { return base }
+    }
+    return key.trimmingCharacters(in: quoteTrimSet)
+}
 
 func isLocalDevice(_ candidate: String) -> Bool {
     let norm = normalizeDeviceName(candidate)
@@ -551,7 +566,7 @@ if probe {
     exit(0)
 }
 
-log("START computer=[\(localComputerName)] onlyCurrent=\(onlyCurrentComputer) targets=\(targetBundleIds.joined(separator: ",")) retry=\(sessionRetrySec)s remoteSkip=\(remoteSkipSec)s wait=\(switchWaitMs)ms")
+log("START computer=[\(localComputerName)] onlyCurrent=\(onlyCurrentComputer) returnPrev=\(returnToPreviousSession) targets=\(targetBundleIds.joined(separator: ",")) retry=\(sessionRetrySec)s remoteSkip=\(remoteSkipSec)s wait=\(switchWaitMs)ms")
 var ticks = 0
 var paused = false
 
@@ -640,29 +655,39 @@ while true {
                     }
                 }
 
+                var restoreTag: String? = nil
                 if let remote = skippedRemote {
                     remoteSessions[target.key] = RemoteSessionEntry(device: remote, detectedAt: Date())
                     sessionAttempts.removeValue(forKey: target.key)
                     log("SKIP[跳转后-非本机] [\(target.key.prefix(50))] 设备=[\(remote)] 本机=[\(localComputerName)]（\(remoteSkipSec)s 内不再跳转）")
-                    if let prev = previousSession {
-                        var br = AXUIElementPerformAction(prev.el, "AXPress" as CFString)
-                        if br != .success {
-                            let fallbackScan = scanWindow(w, collectFlags: true)
-                            if let matched = fallbackScan.sidebarSessions.first(where: { $0.key == prev.key }) {
-                                br = AXUIElementPerformAction(matched.el, "AXPress" as CFString)
-                            }
-                        }
-                        log("  BACK 切回原会话 [\(prev.key.prefix(50))] -> \(br == .success ? "ok" : "err(\(br.rawValue))")")
-                        if br == .success {
-                            Thread.sleep(forTimeInterval: TimeInterval(max(switchWaitMs, 500)) / 1000.0)
-                        }
-                    }
+                    restoreTag = "非本机切回"
                 } else if hitAfterJump {
                     sessionAttempts.removeValue(forKey: target.key)
                     remoteSessions.removeValue(forKey: target.key)
+                    // 留出 300ms 让 Gemini.app 提交确认卡片动作后再切回原会话
+                    if returnToPreviousSession, previousSession != nil {
+                        Thread.sleep(forTimeInterval: 0.3)
+                    }
+                    restoreTag = "批准后切回"
                 } else {
                     let prevMiss = sessionAttempts[target.key]?.missCount ?? 0
                     sessionAttempts[target.key] = SessionAttempt(lastTime: Date(), missCount: prevMiss + 1)
+                }
+
+                if returnToPreviousSession, let tag = restoreTag, let prev = previousSession {
+                    var br = AXUIElementPerformAction(prev.el, "AXPress" as CFString)
+                    if br != .success {
+                        let fallbackScan = scanWindow(w, collectFlags: true)
+                        let prevBase = baseSessionTitle(prev.key)
+                        if let matched = fallbackScan.sidebarSessions.first(where: { $0.key == prev.key })
+                            ?? fallbackScan.sidebarSessions.first(where: { baseSessionTitle($0.key) == prevBase }) {
+                            br = AXUIElementPerformAction(matched.el, "AXPress" as CFString)
+                        }
+                    }
+                    log("  BACK[\(tag)] [\(prev.key.prefix(50))] -> \(br == .success ? "ok" : "err(\(br.rawValue))")")
+                    if br == .success {
+                        Thread.sleep(forTimeInterval: TimeInterval(max(switchWaitMs, 500)) / 1000.0)
+                    }
                 }
             }
         }
