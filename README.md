@@ -108,9 +108,12 @@ cd gemini-allow
 
 ### 有红旗却没有自动确认，怎么排查？
 
-红旗只表示会话需要注意，也可能是用量限额或等待输入。保留现场，运行以下命令查看各窗口当前打开的会话和最近的处理记录。
+红旗只表示会话需要注意，也可能是用量限额或等待输入。先核对后台进程、暂停标记和最近的心跳，再查看当前窗口和处理记录。
 
 ```bash
+launchctl print "gui/$(id -u)/local.gemini-allow" | grep -E 'state =|pid ='
+test -e ~/.gemini-allow.STOP && echo '已暂停'
+grep ' HEARTBEAT ' ~/Library/Logs/gemini-allow.log | tail -2
 ~/.local/bin/gemini-allow --probe
 grep -E 'START|WAIT |PAUSED|RESUME|FLAG 跳转|AXPress|AXSelectedRows|已核实|SKIP\[|MISS |PRESS\[|BACK\[' ~/Library/Logs/gemini-allow.log | tail -30
 ```
@@ -129,6 +132,19 @@ grep -E 'START|WAIT |PAUSED|RESUME|FLAG 跳转|AXPress|AXSelectedRows|已核实|
 | `BACK[…]` | 这是切回原会话的结果。判断确认是否成功时，请看它之前的 `PRESS`、`SKIP` 或 `MISS`。 |
 
 服务优先按 Gemini 提供的会话 ID 定位。旧版缺少 ID 时，只有去掉状态后缀后标题唯一才会重试点击，不使用备用选行。可运行 `./scripts/test.sh` 离线验证这些逻辑，测试不会操作 Gemini 或启动守护进程。
+
+#### 已核实跳转，却反复出现 `MISS`
+
+检查是否有其他自动确认工具在处理同一张卡片。例如，GeminiAutoConsent 即使关闭了后台跳转，也能在本服务打开会话后点击当前卡片。此时本服务可能只看到卡片消失，连续未命中后进入最长 5 分钟的默认冷却。`ONLY_CURRENT_COMPUTER` 仅约束本服务，其他工具仍可能点击外机任务。
+
+若同时安装了 GeminiAutoConsent，可用以下命令核对进程、暂停标记和最近点击时间。其日志使用本地时间，对照本服务的 UTC 日志时需先换算时区。时间重合是排查线索，任务是否执行成功还要看 Gemini 的执行结果。
+
+```bash
+launchctl print "gui/$(id -u)/local.gemini.autoconsent" | grep -E 'state =|pid ='
+support="$HOME/Library/Application Support/GeminiAutoConsent"
+test -e "$support/PAUSED" && echo 'GeminiAutoConsent 已暂停'
+grep '已自动点击' "$support/logs/consent.log" | tail -5 | cut -d '|' -f1
+```
 
 ### 自定义配置 (`~/.gemini-allow.conf`)
 
