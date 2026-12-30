@@ -2,12 +2,17 @@
 # Default path: ~/.gemini-allow.conf
 # Reload configuration: launchctl kickstart -k gui/$(id -u)/local.gemini-allow
 
+# 全自动模式。设为 1 后按内置按钮识别授权卡，包括「取消 / 允许」的文件夹访问和远程联网。
+# 可能允许 Gemini 访问含密钥的整个目录，不审核命令或目录内容。仅对信任的任务启用。
+# 此模式优先于 ALLOW_CHAT_REMOTE_NETWORK 和新版按钮的 ALLOW_NEEDLE，仍遵守 ONLY_CURRENT_COMPUTER。
+AUTO_APPROVE_ALL=0
+
 # 用 | 分隔多个动作。保留快捷键后缀以兼容旧版 Gemini。
 # 新版短标签沿用下方配置的动作，额外校验按钮标识和同一容器内的拒绝按钮。
 # 自定义特征仍按子串匹配，请避免使用可能出现在聊天正文中的通用词。
 ALLOW_NEEDLE=在此对话中允许|Allow for this chat|在這個對話中允許|允許此對話使用|允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return
 
-# 对话授权涉及可联网的远程电脑时，默认留给用户确认。设为 1 会自动同意这类授权。
+# 未启用全自动模式时，设为 1 会自动同意对话内使用可联网的远程电脑。
 # 该选项不改变 ONLY_CURRENT_COMPUTER 对绑定其他 Mac 的会话的限制。
 ALLOW_CHAT_REMOTE_NETWORK=0
 

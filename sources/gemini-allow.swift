@@ -42,6 +42,7 @@ let probe = CommandLine.arguments.contains("--probe")
 
 // 默认值，实际从 ~/.gemini-allow.conf 读取；改配置不必重编译。支持用 `|` 分隔多个匹配特征。
 var allowNeedleRaw = "在此对话中允许|Allow for this chat|在這個對話中允許|允許此對話使用|允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return"
+var autoApproveAll = false
 var allowChatRemoteNetwork = false
 var flagNeedleRaw = "需要注意|Needs attention|需要處理"
 var sessionRetrySec = 60
@@ -63,6 +64,8 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
         let val = String(parts[1]).trimmingCharacters(in: .whitespaces)
         switch key {
             case "ALLOW_NEEDLE" where !val.isEmpty: allowNeedleRaw = val
+            case "AUTO_APPROVE_ALL":
+                autoApproveAll = ["1", "true", "yes", "on"].contains(val.lowercased())
             case "ALLOW_CHAT_REMOTE_NETWORK":
                 allowChatRemoteNetwork = ["1", "true", "yes", "on"].contains(val.lowercased())
             case "FLAG_NEEDLE" where !val.isEmpty: flagNeedleRaw = val
@@ -105,9 +108,10 @@ let denyWords = [
     "始终允许", "Always allow", "一律允許", "永遠允許"
 ]
 
-// 新版不再把快捷键读进 AXDescription。沿用配置中的动作范围，避免重新启用用户删掉的动作。
+// 新版不再把快捷键读进 AXDescription。默认沿用配置中的动作范围。
 let chatActions = ["在此对话中允许", "Allow for this chat", "在這個對話中允許", "允許此對話使用"]
-let shortActions = ["允许", "允许一次", "继续", "Allow", "Allow once", "Continue"] + chatActions
+let approvalPriority = chatActions + ["允许一次", "Allow once", "允許一次", "允许", "Allow", "允許"]
+let shortActions = approvalPriority + ["继续", "Continue"]
 let shortcutSuffixes = ["，键盘快捷键为 Command Return", ", keyboard shortcut Command Return"]
 let configuredActions = Set(shortActions.filter { action in
     allowNeedles.contains(action) || shortcutSuffixes.contains { allowNeedles.contains(action + $0) }
@@ -119,12 +123,12 @@ func actionLabel(_ name: String) -> String {
     return String(name.dropLast(suffix.count))
 }
 
-// 同一容器内只选一个授权范围。新卡片的否定按钮是“不允许”，不能据此放宽其他卡片的识别。
+// 只在同一个容器内比较授权范围，顺序不依赖 Gemini 的控件排列。
 struct ApprovalGroup {
     var deny = false
     var dontAllow = false
     var cancel = false
-    var chatLabel: String?
+    var labels = Set<String>()
     var remoteNetwork = false
 
     mutating func inspect(role: String, text: String, id: String = "") {
@@ -136,7 +140,7 @@ struct ApprovalGroup {
             if ["不允许", "不允許", "Don’t allow", "Don't allow", "Don’t Allow", "Don't Allow"].contains(label) {
                 dontAllow = true
             }
-            if chatActions.contains(label) { chatLabel = label }
+            if shortActions.contains(label) { labels.insert(label) }
         } else if role == "AXHeading" || role == "AXStaticText" {
             // 此类提示的标题可能仍为英文，且不一定显示其他 Mac 的设备徽章。
             let remote = ["remote computer", "remote machine", "远程电脑", "远程计算机", "远端电脑", "遠端電腦", "遙距電腦"]
@@ -171,8 +175,23 @@ enum ApprovalDecision: Equatable { case ignore, press, manual(ManualReason) }
 // 先筛选文字，只有候选按钮才发起额外的辅助功能查询。
 func approvalDecision(name: String, id: @autoclosure () -> String, enabled: @autoclosure () -> Bool,
                       group: @autoclosure () -> ApprovalGroup, actions: Set<String> = configuredActions,
-                      remoteNetworkAllowed: Bool = allowChatRemoteNetwork) -> ApprovalDecision {
+                      remoteNetworkAllowed: Bool = allowChatRemoteNetwork,
+                      automatic: Bool = autoApproveAll) -> ApprovalDecision {
     let label = actionLabel(name)
+    // 全自动模式按内置动作识别新版卡片，旧配置缺少对话授权时也能选中它。
+    // 兼容无标识的旧版快捷键按钮，但不接受正文里的快捷键子串。
+    if automatic {
+        let legacy = legacyNeedles.contains(name)
+        guard shortActions.contains(label) || legacy,
+              !denyWords.contains(where: name.localizedCaseInsensitiveContains), enabled() else { return .ignore }
+        let peers = group()
+        if peers.deny || peers.dontAllow || peers.cancel {
+            guard id() == "tab_stop_" + label else { return .ignore }
+            let priority = peers.deny ? shortActions : approvalPriority
+            return priority.first(where: peers.labels.contains) == label ? .press : .ignore
+        }
+        return legacy && !chatActions.contains(label) && id().isEmpty ? .press : .ignore
+    }
     let isChat = chatActions.contains(label)
     let isShort = actions.contains(name)
     guard (isChat ? actions.contains(label) : isShort || legacyNeedles.contains(where: name.contains)),
@@ -185,7 +204,7 @@ func approvalDecision(name: String, id: @autoclosure () -> String, enabled: @aut
         return .press
     }
     // 即使普通按钮在遍历顺序中排在前面，也不对同一张卡片重复点击。
-    if let chat = peers.chatLabel, actions.contains(chat) || peers.remoteNetwork { return .ignore }
+    if let chat = chatActions.first(where: peers.labels.contains), actions.contains(chat) || peers.remoteNetwork { return .ignore }
     if chatActions.contains(where: name.contains) { return .ignore }
     // 文件夹访问等请求使用“取消”而非“拒绝”。提示用户处理，不放宽自动点击条件。
     if peers.cancel && !peers.deny && ["允许", "Allow"].contains(label) && id() == "tab_stop_" + label {
@@ -812,7 +831,7 @@ func targetWindows() -> [(pid_t, [AXUIElement])] {
 }
 
 if probe {
-    log("PROBE：本机=[\(localComputerName)] 仅限本机=\(onlyCurrentComputer) 对话内远程联网=\(allowChatRemoteNetwork)")
+    log("PROBE：本机=[\(localComputerName)] 仅限本机=\(onlyCurrentComputer) 全自动=\(autoApproveAll) 对话内远程联网=\(autoApproveAll || allowChatRemoteNetwork)")
     let t0 = Date()
     for (_, wins) in targetWindows() {
         for (idx, w) in wins.enumerated() {
@@ -844,7 +863,7 @@ if probe {
     exit(0)
 }
 
-log("START computer=[\(localComputerName)] onlyCurrent=\(onlyCurrentComputer) chatRemoteNetwork=\(allowChatRemoteNetwork) returnPrev=\(returnToPreviousSession) targets=\(targetBundleIds.joined(separator: ",")) retry=\(sessionRetrySec)s remoteSkip=\(remoteSkipSec)s wait=\(switchWaitMs)ms")
+log("START computer=[\(localComputerName)] onlyCurrent=\(onlyCurrentComputer) autoApproveAll=\(autoApproveAll) chatRemoteNetwork=\(autoApproveAll || allowChatRemoteNetwork) returnPrev=\(returnToPreviousSession) targets=\(targetBundleIds.joined(separator: ",")) retry=\(sessionRetrySec)s remoteSkip=\(remoteSkipSec)s wait=\(switchWaitMs)ms")
 var ticks = 0
 var paused = false
 var retries = SessionRetries()

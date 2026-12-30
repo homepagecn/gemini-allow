@@ -18,9 +18,10 @@ func runTests() {
         return result
     }
     func decision(_ name: String, _ peers: ApprovalGroup, id: String? = nil, enabled: Bool = true,
-                  network: Bool = false, actions: Set<String> = configuredActions) -> ApprovalDecision {
+                  network: Bool = false, actions: Set<String> = configuredActions,
+                  automatic: Bool = false) -> ApprovalDecision {
         approvalDecision(name: name, id: id ?? "tab_stop_" + name, enabled: enabled,
-                         group: peers, actions: actions, remoteNetworkAllowed: network)
+                         group: peers, actions: actions, remoteNetworkAllowed: network, automatic: automatic)
     }
     let chat = "在此对话中允许"
     let labels = ["不允许", "允许一次", chat]
@@ -60,6 +61,39 @@ func runTests() {
     var loading = group(["允许一次", "拒绝"])
     loading.inspect(role: "AXStaticText", text: "允许 Gemini 在可联网的远程电脑上运行任务吗？")
     check(decision("允许一次", loading) == .manual(.remoteNetwork), "远程联网卡片尚在加载时不点击普通按钮")
+
+    // 按真实卡片顺序回放，旧配置只有普通允许动作。全自动模式仍需同组反向按钮及正确标识。
+    for (buttons, expected) in [
+        (["取消", "允许"], ["允许"]),
+        (["Allow", "Cancel"], ["Allow"]),
+        (["取消", "允許"], ["允許"]),
+        (["不允许", "允许一次"], ["允许一次"]),
+        (["允许", "允许一次", "拒绝", "始终允许"], ["允许一次"]),
+        (["允许", "拒绝", chat, "允许一次"], [chat]),
+        (["Allow for this chat", "Don’t allow", "Allow once"], ["Allow for this chat"]),
+        (["继续", "拒绝"], ["继续"]),
+        (["继续", "取消"], []),
+        (["允许", "允许一次"], []),
+        (["拒绝", "始终允许", "安装", "删除"], [])
+    ] {
+        let peers = group(buttons)
+        let chosen = buttons.filter { decision($0, peers, actions: ["允许"], automatic: true) == .press }
+        check(chosen == expected, "全自动模式选择错误 \(buttons) -> \(chosen)")
+    }
+    check(labels.filter { decision($0, networkGroup, automatic: true) == .press } == [chat],
+          "全自动模式只选一次远程联网授权")
+    check(decision("允许一次", loading, automatic: true) == .press, "仅提供单次授权时也能继续")
+    check(decision("允许", folder, id: "markdown", automatic: true) == .ignore, "全自动不点击同名正文")
+    check(decision("允许", folder, enabled: false, automatic: true) == .ignore, "全自动跳过禁用按钮")
+    check(decision("允许", group(["允许"]), automatic: true) == .ignore, "全自动不点击孤立的短标签")
+    check(decision("允许，键盘快捷键为 Command Return", ApprovalGroup(), id: "", automatic: true) == .press,
+          "全自动兼容旧版快捷键")
+    check(decision("允许，键盘快捷键为 Command Return", folder, id: "markdown", automatic: true) == .ignore,
+          "全自动不以快捷键绕过新版标识校验")
+    check(decision("请点击允许，键盘快捷键为 Command Return", ApprovalGroup(), id: "", automatic: true) == .ignore,
+          "全自动不匹配正文中的快捷键子串")
+    check(decision("允许，键盘快捷键为 Command Return", ApprovalGroup(), id: "markdown", automatic: true) == .ignore,
+          "有正文标识的同名文本不能回退到旧版匹配")
 
     let local = "Dev's iMac"
     var device = DeviceScope.unmarked
@@ -203,6 +237,11 @@ func runTests() {
                expected: .missed("远程联网授权需手动确认"), clicks: 0)
     verifyPoll([WindowScan(allowButtons: card, manualReason: .cancelAllow), ready],
                expected: .missed("「取消 / 允许」卡片需手动确认"), clicks: 0)
+    let folderButtons = ["取消", "允许"].filter { decision($0, folder, automatic: true) == .press }.map { (element, $0) }
+    verifyPoll([WindowScan(allowButtons: folderButtons, device: .local)], expected: .pressed, clicks: 1)
+    verifyPoll([WindowScan(allowButtons: folderButtons, device: .remote("Other"))], expected: .remote("Other"), clicks: 0)
+    verifyPoll([WindowScan(allowButtons: folderButtons, device: .unresolved)],
+               expected: .missed("设备归属未确认"), clicks: 0)
     verifyPoll([WindowScan(allowButtons: [(element, chat)], device: .remote("Other"))],
                expected: .remote("Other"), clicks: 0)
     verifyPoll([WindowScan(allowButtons: [(element, chat)], device: .local)], expected: .pressed, clicks: 1)
