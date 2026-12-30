@@ -188,6 +188,13 @@ func size(_ el: AXUIElement) -> CGSize? {
     return s
 }
 
+struct SidebarSession {
+    var el: AXUIElement
+    var key: String
+    var width: CGFloat
+    var explicitPrefix: Bool
+}
+
 struct FlaggedSession {
     var el: AXUIElement
     var name: String
@@ -199,6 +206,8 @@ struct FlaggedSession {
 struct WindowScan {
     var allowButtons: [(AXUIElement, String)] = []
     var flaggedSessions: [FlaggedSession] = []
+    var sidebarSessions: [(el: AXUIElement, key: String)] = []
+    var activeSession: SidebarSession? = nil
     var remoteDevice: String? = nil
 }
 
@@ -268,21 +277,33 @@ func parseConnectedDevice(_ text: String) -> String? {
     return nil
 }
 
-func parseSessionIdentity(_ rawName: String, rowSelected: Bool) -> (key: String, selected: Bool) {
+func parseSessionIdentity(_ rawName: String, rowSelected: Bool) -> (key: String, selected: Bool, explicitPrefix: Bool) {
     for prefix in selectedSessionPrefixes where rawName.hasPrefix(prefix) {
         let stripped = String(rawName.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        if !stripped.isEmpty { return (stripped, true) }
+        if !stripped.isEmpty { return (stripped, true, true) }
     }
-    return (rawName, rowSelected)
+    return (rawName, rowSelected, false)
 }
 
-// 单次遍历收集「允许」按钮、「带旗」会话与当前窗口所属设备状态：
+// 单次遍历收集「允许」按钮、「带旗」会话、当前选中会话与窗口所属设备状态：
 // 1. 正文滚动区（AXScrollArea）内仅对 AXButton 读取文本属性，既减少 AX IPC，又彻底避免聊天 Markdown 文本干扰设备识别。
-// 2. 侧栏 AXOutline 跳过视口外的离屏 AXRow；顶栏/输入栏保留浅层遍历预算以稳定识别远程设备徽章与设备芯片。
+// 2. 侧栏 AXOutline 跳过视口外的离屏 AXRow（若当前选中行已滚出视口则通过 AXSelectedRows 兜底读取）；顶栏/输入栏保留浅层遍历预算。
 func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
     var result = WindowScan()
     var visited = 0
     let winTopY = point(root)?.y
+    let offscreenMarker = CGRect(x: 0, y: 0, width: -1, height: -1)
+
+    func recordActiveCandidate(el: AXUIElement, key: String, explicitPrefix: Bool, width: CGFloat) {
+        guard width > 40 else { return }
+        if let cur = result.activeSession {
+            if (explicitPrefix && !cur.explicitPrefix) || (explicitPrefix == cur.explicitPrefix && width > cur.width) {
+                result.activeSession = SidebarSession(el: el, key: key, width: width, explicitPrefix: explicitPrefix)
+            }
+        } else {
+            result.activeSession = SidebarSession(el: el, key: key, width: width, explicitPrefix: explicitPrefix)
+        }
+    }
 
     func visit(_ el: AXUIElement, _ depth: Int, _ outlineBounds: CGRect?, _ inScroll: Bool, _ rowSelected: Bool, siblings: [AXUIElement]) {
         if depth > 50 || (visited >= 8000 && depth > 8) || visited >= 12000 { return }
@@ -291,11 +312,11 @@ func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
 
         if role == "AXOutline" {
             if !collectFlags { return }
-            let bounds: CGRect?
+            let bounds: CGRect
             if let op = point(el), let os = size(el), os.width > 0, os.height > 0 {
                 bounds = CGRect(origin: op, size: os)
             } else {
-                bounds = nil
+                bounds = offscreenMarker
             }
             if let kids = attr(el, "AXChildren") as? [AXUIElement] {
                 for k in kids.prefix(2500) {
@@ -303,17 +324,24 @@ func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
                     visit(k, depth + 1, bounds, false, false, siblings: kids)
                 }
             }
+            if result.activeSession == nil, let selectedRows = attr(el, "AXSelectedRows") as? [AXUIElement] {
+                for row in selectedRows.prefix(2) {
+                    visit(row, depth + 1, offscreenMarker, false, true, siblings: selectedRows)
+                }
+            }
             return
         }
 
         var currentRowSelected = rowSelected
         if role == "AXRow", let bounds = outlineBounds {
-            if let rp = point(el), let rs = size(el) {
+            if bounds.width > 0, let rp = point(el), let rs = size(el) {
                 if rs.height <= 0 || (rp.y + rs.height) < (bounds.minY - 4) || rp.y > (bounds.maxY + 4) {
                     return
                 }
             }
-            currentRowSelected = ((attr(el, "AXSelected") as? Bool) == true)
+            if !currentRowSelected {
+                currentRowSelected = ((attr(el, "AXSelected") as? Bool) == true)
+            }
         }
 
         let nowInScroll = inScroll || (role == "AXScrollArea")
@@ -327,10 +355,20 @@ func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
             if role == "AXButton", !name.isEmpty {
                 if isApprovalButton(el, name: name, siblings: siblings) {
                     result.allowButtons.append((el, name))
-                } else if collectFlags, outlineBounds != nil, flagNeedles.contains(where: { name.contains($0) }) {
-                    if let p = point(el), let s = size(el), s.width > 0, s.height > 0 {
-                        let (key, sel) = parseSessionIdentity(name, rowSelected: currentRowSelected)
-                        result.flaggedSessions.append(FlaggedSession(el: el, name: name, key: key, point: p, selected: sel))
+                } else if collectFlags, outlineBounds != nil {
+                    let (key, sel, explicitPrefix) = parseSessionIdentity(name, rowSelected: currentRowSelected)
+                    result.sidebarSessions.append((el: el, key: key))
+                    let buttonSelected = sel || ((attr(el, "AXSelected") as? Bool) == true)
+                    let isFlagged = flagNeedles.contains(where: { name.contains($0) })
+                    if isFlagged || buttonSelected {
+                        if let s = size(el), s.width > 0, s.height > 0 {
+                            if buttonSelected {
+                                recordActiveCandidate(el: el, key: key, explicitPrefix: explicitPrefix, width: s.width)
+                            }
+                            if isFlagged, let p = point(el) {
+                                result.flaggedSessions.append(FlaggedSession(el: el, name: name, key: key, point: p, selected: buttonSelected))
+                            }
+                        }
                     }
                 }
             }
@@ -496,6 +534,9 @@ if probe {
             } else {
                 log("  💻 窗口#\(idx + 1): 本机任务（允许自动批准）")
             }
+            if let active = scan.activeSession {
+                log("  📌 当前选中会话: \(active.key.prefix(50))")
+            }
             for item in scan.flaggedSessions {
                 let selTag = item.selected ? " [当前选中]" : ""
                 log("  🚩 \(item.name.prefix(50))\(selTag) @(\(Int(item.point.x)),\(Int(item.point.y)))")
@@ -576,6 +617,7 @@ while true {
                     }
                 }
                 guard let target = chosen else { continue }
+                let previousSession = (scan.activeSession?.key != target.key) ? scan.activeSession : nil
 
                 log("FLAG 跳转 [\(target.key.prefix(50))]")
                 let jr = AXUIElementPerformAction(target.el, "AXPress" as CFString)
@@ -602,6 +644,19 @@ while true {
                     remoteSessions[target.key] = RemoteSessionEntry(device: remote, detectedAt: Date())
                     sessionAttempts.removeValue(forKey: target.key)
                     log("SKIP[跳转后-非本机] [\(target.key.prefix(50))] 设备=[\(remote)] 本机=[\(localComputerName)]（\(remoteSkipSec)s 内不再跳转）")
+                    if let prev = previousSession {
+                        var br = AXUIElementPerformAction(prev.el, "AXPress" as CFString)
+                        if br != .success {
+                            let fallbackScan = scanWindow(w, collectFlags: true)
+                            if let matched = fallbackScan.sidebarSessions.first(where: { $0.key == prev.key }) {
+                                br = AXUIElementPerformAction(matched.el, "AXPress" as CFString)
+                            }
+                        }
+                        log("  BACK 切回原会话 [\(prev.key.prefix(50))] -> \(br == .success ? "ok" : "err(\(br.rawValue))")")
+                        if br == .success {
+                            Thread.sleep(forTimeInterval: TimeInterval(max(switchWaitMs, 500)) / 1000.0)
+                        }
+                    }
                 } else if hitAfterJump {
                     sessionAttempts.removeValue(forKey: target.key)
                     remoteSessions.removeValue(forKey: target.key)
