@@ -12,3 +12,4 @@ xcrun swiftc -swift-version 5 -warnings-as-errors -D TESTING \
 "$work/tests"
 
 "$ROOT_DIR/tests/switch-service.sh"
+"$ROOT_DIR/tests/restart-service.sh"

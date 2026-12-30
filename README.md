@@ -40,6 +40,7 @@ gemini-allow/
 ├── scripts/
 │   ├── build.sh                     # 编译并签名 Swift 源码
 │   ├── install.sh                   # 一键安装部署服务与插件
+│   ├── restart.sh                   # 更新源码后编译并重启，支持跳过编译
 │   ├── setup-cert.sh                # 本地持久化自签名证书初始化
 │   ├── switch-to-gemini-allow.sh    # 停用 GeminiAutoConsent 并启动本服务
 │   ├── test.sh                      # 运行离线回归测试
@@ -48,6 +49,7 @@ gemini-allow/
 │   └── gemini-allow.swift           # 核心守护进程源码
 ├── tests/
 │   ├── SessionTests.swift           # 模拟设备、侧栏和审批卡片
+│   ├── restart-service.sh           # 隔离测试手动重启流程
 │   └── switch-service.sh            # 隔离测试服务切换流程
 └── swiftbar/
     └── gemini-allow.5s.sh           # SwiftBar 菜单栏状态监控插件
@@ -102,6 +104,22 @@ cd gemini-allow
 
 ## 常用操作与配置
 
+### 更新后手动重启
+
+更新源码后，在仓库根目录执行以下命令，无需 `sudo`。
+
+```bash
+./scripts/restart.sh
+```
+
+脚本会编译并签名当前源码，替换 `~/.local/bin/gemini-allow`，然后重启当前用户的服务并显示新进程的 PID。编译或签名失败时，原进程继续运行。脚本保留已有配置和暂停状态，不会启动或停用 GeminiAutoConsent。
+
+如果只修改了 `~/.gemini-allow.conf`，可以跳过编译，直接重启已安装的程序。
+
+```bash
+./scripts/restart.sh --no-build
+```
+
 ### 状态控制
 - **暂停监控**：
   ```bash
@@ -114,10 +132,6 @@ cd gemini-allow
 - **查看实时日志**：
   ```bash
   tail -f ~/Library/Logs/gemini-allow.log
-  ```
-- **重启服务**：
-  ```bash
-  launchctl kickstart -k gui/$(id -u)/local.gemini-allow
   ```
 
 ### 全自动处理本机的授权卡片
