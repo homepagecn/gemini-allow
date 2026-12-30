@@ -130,5 +130,52 @@ func runTests() {
     verifyPoll([WindowScan(), nil, ready], expected: .interrupted, clicks: 0)
     verifyPoll([WindowScan()], expected: .missed("未发现允许按钮"), clicks: 0)
     verifyPoll([ready, WindowScan()], expected: .missed("未确认按钮点击成功"), clicks: 1, succeeds: false)
-    print("通过 \(checks) 项断言，覆盖设备识别、跳转重试、选中验证、确认和切回。")
+
+    // 模拟连续三次未命中，再让同一会话的红旗消失并在 300 秒内重新出现。
+    let start = Date(timeIntervalSince1970: 1000)
+    var retries = SessionRetries()
+    func next(_ scan: WindowScan, _ seconds: TimeInterval) -> String? {
+        retries.observe(scan)
+        return retries.next(in: scan, remote: [:], at: start.addingTimeInterval(seconds))?.key
+    }
+    for (offset, delay) in [(0.0, 60.0), (60.0, 120.0), (180.0, 300.0)] {
+        check(next(before, offset) == target.key, "持续带旗到期后重新检查")
+        let wait = retries.miss(target, flagCleared: false, at: start.addingTimeInterval(offset))
+        check(wait == delay, "连续未命中应按配置退避")
+        check(next(renamed, offset + delay - 1) == nil, "带旗状态下改名不取消冷却")
+    }
+    let other = item("D", target.title)
+    let otherWindow = WindowScan(sidebarSessions: [item("D", "目标")])
+    retries.observe(WindowScan())
+    retries.observe(otherWindow)
+    check(next(before, 479) == nil, "不可见或另一窗口的同名会话不能清除冷却")
+    check(next(WindowScan(sidebarSessions: [target, other]), 479) == other.key, "冷却只影响目标 ID")
+    retries.observe(after)
+    check(next(before, 479) == target.key, "红旗消失后同 ID 的下一条待办不应等待")
+    check(retries.miss(target, flagCleared: false, at: start.addingTimeInterval(479)) == 60, "新待办应从首次未命中开始")
+    retries.reset(target)
+    check(next(before, 480) == target.key, "当前会话批准后清除旧冷却")
+
+    // 回放旧故障：确认按钮已消失，跳转后扫描仍返回未命中，侧栏显示已继续运行。
+    let selectedFlag = WindowScan(sidebarSessions: [item("B", target.title, selected: true)])
+    let running = WindowScan(sidebarSessions: [item("B", "“目标”，进行中", selected: true)])
+    var cleared = false
+    var frames = [selectedFlag, running, selectedFlag, selectedFlag]
+    let result = checkAfterJump(scan: { _ in
+        let frame = frames.removeFirst()
+        if frame.flagCleared(for: target) { cleared = true }
+        return frame
+    }, approve: { _ in preconditionFailure("不能点击不存在的按钮") })
+    check(result == .missed("未发现允许按钮"), "红旗消失不能冒充点击成功")
+    check(retries.miss(target, flagCleared: cleared, at: start) == nil, "同轮红旗曾消失，不累计未命中")
+    check(next(before, 1) == target.key, "切回前已有新红旗时，下一轮立即检查")
+    check(!WindowScan().flagCleared(for: target), "目标不可见不表示已清除")
+    check(!WindowScan(sidebarSessions: [legacy, legacyAfter]).flagCleared(for: legacy), "同名歧义不清除")
+    check(WindowScan(sidebarSessions: [legacyAfter]).flagCleared(for: legacy), "唯一旧版标题可识别状态切换")
+    let remoteCache = [target.key: RemoteSessionEntry(device: "Other", detectedAt: start)]
+    check(retries.next(in: before, remote: remoteCache, at: start.addingTimeInterval(1)) == nil,
+          "红旗重现不能绕过远程设备静默期")
+    check(retries.next(in: before, remote: remoteCache, at: start.addingTimeInterval(1800))?.key == target.key,
+          "远程静默期结束后再复查")
+    print("通过 \(checks) 项断言，覆盖设备识别、跳转重试、选中验证、确认、切回和冷却。")
 }

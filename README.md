@@ -115,7 +115,7 @@ launchctl print "gui/$(id -u)/local.gemini-allow" | grep -E 'state =|pid ='
 test -e ~/.gemini-allow.STOP && echo '已暂停'
 grep ' HEARTBEAT ' ~/Library/Logs/gemini-allow.log | tail -2
 ~/.local/bin/gemini-allow --probe
-grep -E 'START|WAIT |PAUSED|RESUME|FLAG 跳转|AXPress|AXSelectedRows|已核实|SKIP\[|MISS |PRESS\[|BACK\[' ~/Library/Logs/gemini-allow.log | tail -30
+grep -E 'START|WAIT |PAUSED|RESUME|FLAG 跳转|AXPress|AXSelectedRows|已核实|SKIP\[|MISS |CLEAR |PRESS\[|BACK\[' ~/Library/Logs/gemini-allow.log | tail -30
 ```
 
 `--probe` 会列出侧栏可见的红旗，但不会打开后台会话、点击按钮或暂停守护进程。探测结果中的设备和按钮属于各窗口当前打开的会话。日志时间以 `Z` 结尾，使用 UTC。
@@ -128,14 +128,17 @@ grep -E 'START|WAIT |PAUSED|RESUME|FLAG 跳转|AXPress|AXSelectedRows|已核实|
 | `设备归属未确认` | 检测到设备控件，但没有读到可靠名称。服务暂缓确认，按普通重试间隔复查，不写入远程设备缓存。 |
 | `目标不再选中` | 处理期间选中项改变或无法核实。服务停止本轮审批和切回，避免打断手动切换。 |
 | `MISS 未发现允许按钮` | 跳转后多次扫描仍未匹配到可点击的确认按钮。检查会话是否在等待其他操作。 |
+| `CLEAR 红旗已消失` | 本次检查中看到目标会话的红旗消失，未命中不计入冷却。这条记录不能证明服务点击了按钮。 |
 | `PRESS[当前]` 或 `PRESS[跳转后]` | 服务尝试点击确认按钮。`ok` 表示辅助功能接口返回成功，任务是否继续需看 Gemini 的状态。 |
-| `BACK[…]` | 这是切回原会话的结果。判断确认是否成功时，请看它之前的 `PRESS`、`SKIP` 或 `MISS`。 |
+| `BACK[…]` | 这是切回原会话的结果。判断确认是否成功时，请看它之前的 `PRESS`、`SKIP`、`CLEAR` 或 `MISS`。 |
 
 服务优先按 Gemini 提供的会话 ID 定位。旧版缺少 ID 时，只有去掉状态后缀后标题唯一才会重试点击，不使用备用选行。可运行 `./scripts/test.sh` 离线验证这些逻辑，测试不会操作 Gemini 或启动守护进程。
 
 #### 已核实跳转，却反复出现 `MISS`
 
-检查是否有其他自动确认工具在处理同一张卡片。例如，GeminiAutoConsent 即使关闭了后台跳转，也能在本服务打开会话后点击当前卡片。此时本服务可能只看到卡片消失，连续未命中后进入最长 5 分钟的默认冷却。`ONLY_CURRENT_COMPUTER` 仅约束本服务，其他工具仍可能点击外机任务。
+普通冷却只针对持续带旗的待办。看到同一会话的红旗消失，或成功点击本机会话的确认按钮后，服务会清除该会话的未命中记录。再次带旗时，下一轮就可以检查。侧栏收起、会话滚出视口或同名无法区分时，服务保留原记录。外机任务的静默期由 `REMOTE_SKIP_SEC` 单独控制。
+
+检查是否有其他自动确认工具在处理同一张卡片。例如，GeminiAutoConsent 即使关闭了后台跳转，也能在本服务打开会话后点击当前卡片。如果红旗在两次扫描之间消失又重现，服务仍可能把它当作同一条待办。`ONLY_CURRENT_COMPUTER` 仅约束本服务，其他工具仍可能点击外机任务。
 
 若同时安装了 GeminiAutoConsent，可用以下命令核对进程、暂停标记和最近点击时间。其日志使用本地时间，对照本服务的 UTC 日志时需先换算时区。时间重合是排查线索，任务是否执行成功还要看 Gemini 的执行结果。
 
@@ -181,7 +184,7 @@ REMOTE_SKIP_SEC=1800
 # 后台跳转处理完毕（本机批准、非本机跳过或无允许按钮空跳）后自动切回原会话（默认 1 开启）
 RETURN_TO_PREVIOUS_SESSION=1
 
-# 带旗会话起始冷却时间（秒，连续未命中会指数退避至上限 300s）
+# 同一条持续带旗的待办首次未命中后的冷却时间（秒），红旗消失后重置
 SESSION_RETRY_SEC=60
 
 # 每次切换或重试后等待选中状态更新的时间（毫秒，最少 400），核实选中后渐进重扫正文

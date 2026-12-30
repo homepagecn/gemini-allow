@@ -238,6 +238,11 @@ struct WindowScan {
     func confirms(_ target: SidebarSession) -> Bool {
         activeSession?.key == target.key && uniqueSession(target) != nil
     }
+
+    // 侧栏收起、滚出视口和旧版标题重名都不能证明红旗已消失。
+    func flagCleared(for target: SidebarSession) -> Bool {
+        uniqueSession(target)?.flagged == false
+    }
 }
 
 let remoteBadgeHints: Set<String> = [
@@ -501,7 +506,6 @@ struct RemoteSessionEntry {
     var device: String
     var detectedAt: Date
 }
-var sessionAttempts: [String: SessionAttempt] = [:]
 var remoteSessions: [String: RemoteSessionEntry] = [:]
 
 func retryInterval(for missCount: Int) -> TimeInterval {
@@ -511,10 +515,47 @@ func retryInterval(for missCount: Int) -> TimeInterval {
     return min(base * 5, 300)
 }
 
-func recordMiss(_ target: SidebarSession, reason: String) {
-    let misses = (sessionAttempts[target.key]?.missCount ?? 0) + 1
-    sessionAttempts[target.key] = SessionAttempt(lastTime: Date(), missCount: misses)
-    log("  MISS \(reason) [\(target.title.prefix(50))]（冷却 \(Int(retryInterval(for: misses)))s）")
+// 冷却只属于同一次持续带旗的待办。远程设备的静默记录独立保留。
+struct SessionRetries {
+    private var attempts: [String: SessionAttempt] = [:]
+
+    mutating func reset(_ item: SidebarSession) {
+        attempts.removeValue(forKey: item.key)
+    }
+
+    mutating func observe(_ scan: WindowScan) {
+        guard !attempts.isEmpty else { return }
+        for item in scan.sidebarSessions where !item.flagged && attempts[item.key] != nil {
+            if scan.flagCleared(for: item) { reset(item) }
+        }
+    }
+
+    mutating func miss(_ target: SidebarSession, flagCleared: Bool, at now: Date) -> TimeInterval? {
+        if flagCleared {
+            reset(target)
+            return nil
+        }
+        let misses = (attempts[target.key]?.missCount ?? 0) + 1
+        attempts[target.key] = SessionAttempt(lastTime: now, missCount: misses)
+        return retryInterval(for: misses)
+    }
+
+    func next(in scan: WindowScan, remote: [String: RemoteSessionEntry], at now: Date) -> SidebarSession? {
+        var chosen: SidebarSession?
+        var oldest = now
+        for item in scan.flaggedSessions where !item.selected {
+            if let rem = remote[item.key], now.timeIntervalSince(rem.detectedAt) < TimeInterval(remoteSkipSec) {
+                continue
+            }
+            guard let attempt = attempts[item.key] else { return item }
+            if now.timeIntervalSince(attempt.lastTime) >= retryInterval(for: attempt.missCount),
+               attempt.lastTime < oldest {
+                oldest = attempt.lastTime
+                chosen = item
+            }
+        }
+        return chosen
+    }
 }
 
 enum SwitchMethod: String {
@@ -569,12 +610,12 @@ func readSidebar(_ session: SidebarSession, window: AXUIElement) -> WindowScan {
     return sidebar.sidebarSessions.isEmpty ? scanWindow(window, collectFlags: true) : sidebar
 }
 
-func switchSession(to target: SidebarSession, from source: SidebarSession?, in window: AXUIElement,
-                   restoring: Bool = false) -> Bool {
+func switchSession(to target: SidebarSession, from source: SidebarSession?,
+                   restoring: Bool = false, read: () -> WindowScan) -> Bool {
     let tag = restoring ? "切回" : "跳转"
     return navigate(to: target, from: source, restoring: restoring, read: {
         if FileManager.default.fileExists(atPath: stopPath) { return WindowScan() }
-        return readSidebar(target, window: window)
+        return read()
     }, perform: { session, method in
         let err = switchAction(session, method: method)
         let status = err == .success ? "ok" : "err(\(err.rawValue))"
@@ -695,6 +736,7 @@ if probe {
 log("START computer=[\(localComputerName)] onlyCurrent=\(onlyCurrentComputer) returnPrev=\(returnToPreviousSession) targets=\(targetBundleIds.joined(separator: ",")) retry=\(sessionRetrySec)s remoteSkip=\(remoteSkipSec)s wait=\(switchWaitMs)ms")
 var ticks = 0
 var paused = false
+var retries = SessionRetries()
 
 while true {
     if FileManager.default.fileExists(atPath: stopPath) {
@@ -720,6 +762,8 @@ while true {
             guard let wins = winsVal as? [AXUIElement] else { continue }
             for w in wins {
                 let scan = scanWindow(w, collectFlags: true)
+                // 即使当前没有任何红旗，也要处理已消失的标记。
+                retries.observe(scan)
 
                 // 1) 当前会话若属于非当前电脑 → 绝不点击允许按钮，并把当前选中的带旗项记入远程跳过缓存。
                 if !scan.device.mayApprove {
@@ -740,36 +784,35 @@ while true {
                         }
                     }
                 } else if !scan.allowButtons.isEmpty {
-                    pressButtons(scan.allowButtons, pid: pid, tag: "当前")
+                    if pressButtons(scan.allowButtons, pid: pid, tag: "当前"), let active = scan.activeSession {
+                        retries.reset(active)
+                    }
                     continue
                 }
 
                 // 2) 当前无可执行本机按钮 → 从带旗会话中挑选未标记为远程且已过冷却期的一项跳进去检查。
-                guard !scan.flaggedSessions.isEmpty else { continue }
-                var chosen: SidebarSession?
-                var oldest = now
-                for item in scan.flaggedSessions {
-                    if item.selected { continue }
-                    if let rem = remoteSessions[item.key],
-                       now.timeIntervalSince(rem.detectedAt) < TimeInterval(remoteSkipSec) {
-                        continue
-                    }
-                    if let att = sessionAttempts[item.key] {
-                        let cooldown = retryInterval(for: att.missCount)
-                        if now.timeIntervalSince(att.lastTime) < cooldown { continue }
-                        if att.lastTime < oldest { oldest = att.lastTime; chosen = item }
-                    } else {
-                        oldest = Date.distantPast
-                        chosen = item
-                        break
-                    }
-                }
-                guard let target = chosen else { continue }
+                guard let target = retries.next(in: scan, remote: remoteSessions, at: now) else { continue }
                 let previousSession = scan.activeSession
 
+                // 标记可能在跳转或等待审批卡渲染时消失，甚至在切回前已出现下一条待办。
+                var flagCleared = false
+                func readTargetSidebar() -> WindowScan {
+                    let sidebar = readSidebar(target, window: w)
+                    retries.observe(sidebar)
+                    if sidebar.flagCleared(for: target) { flagCleared = true }
+                    return sidebar
+                }
+                func recordMiss(_ reason: String) {
+                    if let cooldown = retries.miss(target, flagCleared: flagCleared, at: Date()) {
+                        log("  MISS \(reason) [\(target.title.prefix(50))]（冷却 \(Int(cooldown))s）")
+                    } else {
+                        log("  CLEAR 红旗已消失 [\(target.title.prefix(50))]（不计入冷却）")
+                    }
+                }
+
                 log("FLAG 跳转 [\(target.title.prefix(50))]")
-                guard switchSession(to: target, from: previousSession, in: w) else {
-                    recordMiss(target, reason: "无法确认跳转")
+                guard switchSession(to: target, from: previousSession, read: readTargetSidebar) else {
+                    recordMiss("无法确认跳转")
                     continue
                 }
                 log("  已核实目标会话选中 [\(target.title.prefix(50))]")
@@ -778,7 +821,7 @@ while true {
                 let result = checkAfterJump(scan: { delayMs in
                     Thread.sleep(forTimeInterval: TimeInterval(delayMs) / 1000.0)
                     let rescan = scanWindow(w, collectFlags: false)
-                    guard readSidebar(target, window: w).confirms(target) else { return nil }
+                    guard readTargetSidebar().confirms(target) else { return nil }
                     return rescan
                 }, approve: { buttons in
                     pressButtons(buttons, pid: pid, tag: "跳转后")
@@ -787,15 +830,15 @@ while true {
                 let restoreTag: String
                 switch result {
                 case .interrupted:
-                    recordMiss(target, reason: "目标不再选中，取消确认和切回")
+                    recordMiss("目标不再选中，取消确认和切回")
                     continue
                 case let .remote(remote):
                     remoteSessions[target.key] = RemoteSessionEntry(device: remote, detectedAt: Date())
-                    sessionAttempts.removeValue(forKey: target.key)
+                    retries.reset(target)
                     log("SKIP[跳转后-非本机] [\(target.title.prefix(50))] 设备=[\(remote)] 本机=[\(localComputerName)]（\(remoteSkipSec)s 内不再跳转）")
                     restoreTag = "非本机切回"
                 case .pressed:
-                    sessionAttempts.removeValue(forKey: target.key)
+                    retries.reset(target)
                     remoteSessions.removeValue(forKey: target.key)
                     // 留出 300ms 让 Gemini.app 提交确认卡片动作后再切回原会话
                     if returnToPreviousSession, previousSession != nil {
@@ -803,12 +846,16 @@ while true {
                     }
                     restoreTag = "批准后切回"
                 case let .missed(reason):
-                    recordMiss(target, reason: reason)
+                    recordMiss(reason)
                     restoreTag = "未命中切回"
                 }
 
                 if returnToPreviousSession, let prev = previousSession {
-                    let restored = switchSession(to: prev, from: target, in: w, restoring: true)
+                    let restored = switchSession(to: prev, from: target, restoring: true) {
+                        let sidebar = readSidebar(prev, window: w)
+                        retries.observe(sidebar)
+                        return sidebar
+                    }
                     log("  BACK[\(restoreTag)] [\(prev.title.prefix(50))] -> \(restored ? "ok" : "未确认切回")")
                 }
             }
