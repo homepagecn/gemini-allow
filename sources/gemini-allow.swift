@@ -6,7 +6,7 @@ import Darwin
 // gemini-allow:
 //   1. 当前会话属于本机且有「允许」确认按钮 → 直接点掉（非本机任务自动跳过）
 //   2. 当前没有，但会话列表里有带红旗（"需要注意"）的本机会话 → 自动跳进去轮询等待渲染并点掉
-// 全程只做 AXPress：不移动鼠标、不改系统焦点、不发键盘事件。
+// 使用辅助功能按钮和侧栏行选择，不移动鼠标、不改系统焦点、不发键盘事件。
 // 停止：touch ~/.gemini-allow.STOP   日志：~/Library/Logs/gemini-allow.log
 
 if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-h") {
@@ -49,6 +49,7 @@ var onlyCurrentComputer = true
 var returnToPreviousSession = true
 var configuredComputerName = ""
 let confPath = home + "/.gemini-allow.conf"
+#if !TESTING
 if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
     for raw in conf.split(separator: "\n") {
         let line = raw.trimmingCharacters(in: .whitespaces)
@@ -74,6 +75,7 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
         }
     }
 }
+#endif
 
 let quoteTrimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'“”‘’「」『』"))
 func normalizeDeviceName(_ raw: String) -> String {
@@ -192,26 +194,50 @@ func size(_ el: AXUIElement) -> CGSize? {
 }
 
 struct SidebarSession {
-    var el: AXUIElement
-    var key: String
-    var width: CGFloat
-    var explicitPrefix: Bool
-}
+    let el: AXUIElement
+    let outline: AXUIElement
+    let title: String
+    let identifier: String?
+    let selected: Bool
+    let flagged: Bool
 
-struct FlaggedSession {
-    var el: AXUIElement
-    var name: String
-    var key: String
-    var point: CGPoint
-    var selected: Bool
+    init(el: AXUIElement, outline: AXUIElement, name: String, rawID: String,
+         buttonSelected: Bool, rowSelected: Bool) {
+        self.el = el
+        self.outline = outline
+        let identity = parseSessionIdentity(name)
+        title = identity.title
+        identifier = rawID.hasPrefix("sidebar.conversation.") ? rawID : nil
+        // 新版会话用按钮的选中状态。写入 AXSelectedRows 后仅行高亮不代表正文已切换。
+        selected = identity.explicitPrefix || buttonSelected || (identifier == nil && rowSelected)
+        flagged = flagNeedles.contains(where: { name.contains($0) })
+    }
+
+    // 同一个会话的标题和状态后缀都会变化。旧版没有 ID 时仅允许唯一的标题匹配。
+    var key: String { identifier ?? "title:" + baseSessionTitle(title) }
 }
 
 struct WindowScan {
     var allowButtons: [(AXUIElement, String)] = []
-    var flaggedSessions: [FlaggedSession] = []
-    var sidebarSessions: [(el: AXUIElement, key: String)] = []
-    var activeSession: SidebarSession? = nil
-    var remoteDevice: String? = nil
+    var sidebarSessions: [SidebarSession] = []
+    var device = DeviceScope.unmarked
+
+    var flaggedSessions: [SidebarSession] { sidebarSessions.filter { $0.flagged } }
+    var activeSession: SidebarSession? {
+        let selected = sidebarSessions.filter { $0.selected }
+        let identified = selected.filter { $0.identifier != nil }
+        let candidates = identified.isEmpty ? selected : identified
+        return candidates.count == 1 ? candidates.first : nil
+    }
+
+    func uniqueSession(_ target: SidebarSession) -> SidebarSession? {
+        let matches = sidebarSessions.filter { $0.key == target.key }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    func confirms(_ target: SidebarSession) -> Bool {
+        activeSession?.key == target.key && uniqueSession(target) != nil
+    }
 }
 
 let remoteBadgeHints: Set<String> = [
@@ -250,12 +276,6 @@ func baseSessionTitle(_ key: String) -> String {
     return key.trimmingCharacters(in: quoteTrimSet)
 }
 
-func isLocalDevice(_ candidate: String) -> Bool {
-    let norm = normalizeDeviceName(candidate)
-    guard !norm.isEmpty, !normalizedLocalComputer.isEmpty else { return false }
-    return norm.caseInsensitiveCompare(normalizedLocalComputer) == .orderedSame
-}
-
 func extractDeviceBeforeComma(_ text: String) -> String {
     if let r = text.range(of: "，") {
         return normalizeDeviceName(String(text[..<r.lowerBound]))
@@ -292,12 +312,52 @@ func parseConnectedDevice(_ text: String) -> String? {
     return nil
 }
 
-func parseSessionIdentity(_ rawName: String, rowSelected: Bool) -> (key: String, selected: Bool, explicitPrefix: Bool) {
+// 未显示设备控件的普通本机会话可正常处理。已显示控件却无法读出归属时，暂缓审批，不写入远程缓存。
+enum DeviceScope: Equatable {
+    case unmarked, unresolved, local, remote(String)
+
+    var mayApprove: Bool { self == .unmarked || self == .local }
+
+    // 同一次跳转的渐进扫描中，设备控件短暂消失不能当作本机证据。
+    mutating func updateAfterJump(_ next: DeviceScope) {
+        if case .remote = self { return }
+        if next != .unmarked { self = next }
+    }
+
+    mutating func observe(_ raw: String?, local: String = normalizedLocalComputer) {
+        if case .remote = self { return }
+        let name = normalizeDeviceName(raw ?? "")
+        guard !name.isEmpty, !local.isEmpty, name.count <= 160,
+              !name.contains(where: { $0.isNewline }), !name.hasSuffix("?"), !name.hasSuffix("？"),
+              !removeDeviceLabels.contains(name) else {
+            if self == .unmarked { self = .unresolved }
+            return
+        }
+        self = name.caseInsensitiveCompare(local) == .orderedSame ? .local : .remote(name)
+    }
+
+    // 输入框 AXValue 可能包含用户草稿，AXDescription 可能只是“接下来做什么？”。
+    // 若“移除设备”与输入区共用容器，不能把任意兄弟节点当成设备标签。
+    mutating func observeChipPeer(role: String, text: String, placeholder: String, local: String = normalizedLocalComputer) {
+        guard chipLabelRoles.contains(role), !text.isEmpty, text != placeholder else { return }
+        let label = normalizeDeviceName(text)
+        if let name = parseRemoteBadgeSummary(text) ?? parseConnectedDevice(text) {
+            observe(name, local: local)
+        } else if label.caseInsensitiveCompare(local) == .orderedSame || macNameSuffixes.contains(where: label.hasSuffix) {
+            observe(label, local: local)
+        }
+    }
+}
+
+let chipLabelRoles: Set<String> = ["AXStaticText", "AXButton", "AXGroup", "AXImage"]
+let macNameSuffixes = ["Mac", "MacBook", "MacBook Air", "MacBook Pro", "Mac mini", "Mac Pro", "Mac Studio"]
+
+func parseSessionIdentity(_ rawName: String) -> (title: String, explicitPrefix: Bool) {
     for prefix in selectedSessionPrefixes where rawName.hasPrefix(prefix) {
         let stripped = String(rawName.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        if !stripped.isEmpty { return (stripped, true, true) }
+        if !stripped.isEmpty { return (stripped, true) }
     }
-    return (rawName, rowSelected, false)
+    return (rawName, false)
 }
 
 // 单次遍历收集「允许」按钮、「带旗」会话、当前选中会话与窗口所属设备状态：
@@ -309,16 +369,7 @@ func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
     let winTopY = point(root)?.y
     let offscreenMarker = CGRect(x: 0, y: 0, width: -1, height: -1)
 
-    func recordActiveCandidate(el: AXUIElement, key: String, explicitPrefix: Bool, width: CGFloat) {
-        guard width > 40 else { return }
-        if let cur = result.activeSession {
-            if (explicitPrefix && !cur.explicitPrefix) || (explicitPrefix == cur.explicitPrefix && width > cur.width) {
-                result.activeSession = SidebarSession(el: el, key: key, width: width, explicitPrefix: explicitPrefix)
-            }
-        } else {
-            result.activeSession = SidebarSession(el: el, key: key, width: width, explicitPrefix: explicitPrefix)
-        }
-    }
+    var currentOutline: AXUIElement?
 
     func visit(_ el: AXUIElement, _ depth: Int, _ outlineBounds: CGRect?, _ inScroll: Bool, _ rowSelected: Bool, siblings: [AXUIElement]) {
         if depth > 50 || (visited >= 8000 && depth > 8) || visited >= 12000 { return }
@@ -327,13 +378,18 @@ func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
 
         if role == "AXOutline" {
             if !collectFlags { return }
+            let previousOutline = currentOutline
+            currentOutline = el
+            defer { currentOutline = previousOutline }
             let bounds: CGRect
             if let op = point(el), let os = size(el), os.width > 0, os.height > 0 {
                 bounds = CGRect(origin: op, size: os)
             } else {
                 bounds = offscreenMarker
             }
-            if let kids = attr(el, "AXChildren") as? [AXUIElement] {
+            let visible = attr(el, "AXVisibleRows") as? [AXUIElement] ?? []
+            let rows = visible.isEmpty ? attr(el, "AXChildren") as? [AXUIElement] : visible
+            if let kids = rows {
                 for k in kids.prefix(2500) {
                     if visited >= 12000 { break }
                     visit(k, depth + 1, bounds, false, false, siblings: kids)
@@ -368,84 +424,55 @@ func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
             let name = title.isEmpty ? desc : title
 
             if role == "AXButton", !name.isEmpty {
-                if isApprovalButton(el, name: name, siblings: siblings) {
-                    result.allowButtons.append((el, name))
-                } else if collectFlags, outlineBounds != nil {
-                    let (key, sel, explicitPrefix) = parseSessionIdentity(name, rowSelected: currentRowSelected)
-                    result.sidebarSessions.append((el: el, key: key))
-                    let buttonSelected = sel || ((attr(el, "AXSelected") as? Bool) == true)
-                    let isFlagged = flagNeedles.contains(where: { name.contains($0) })
-                    if isFlagged || buttonSelected {
-                        if let s = size(el), s.width > 0, s.height > 0 {
-                            if buttonSelected {
-                                recordActiveCandidate(el: el, key: key, explicitPrefix: explicitPrefix, width: s.width)
-                            }
-                            if isFlagged, let p = point(el) {
-                                result.flaggedSessions.append(FlaggedSession(el: el, name: name, key: key, point: p, selected: buttonSelected))
-                            }
-                        }
+                if let outline = currentOutline {
+                    if let s = size(el), s.width > 40, s.height > 0 {
+                        result.sidebarSessions.append(SidebarSession(
+                            el: el, outline: outline, name: name, rawID: str(el, "AXIdentifier"),
+                            buttonSelected: (attr(el, "AXSelected") as? Bool) == true, rowSelected: currentRowSelected))
                     }
+                } else if isApprovalButton(el, name: name, siblings: siblings) {
+                    result.allowButtons.append((el, name))
                 }
             }
 
-            if onlyCurrentComputer, result.remoteDevice == nil, outlineBounds == nil {
+            if onlyCurrentComputer, outlineBounds == nil {
                 if removeDeviceLabels.contains(name) {
-                    for peer in siblings {
-                        for cand in [str(peer, "AXValue"), str(peer, "AXTitle"), str(peer, "AXDescription")] {
-                            let trimmed = cand.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if trimmed.isEmpty || removeDeviceLabels.contains(trimmed) { continue }
-                            let dev = normalizeDeviceName(trimmed)
-                            if !dev.isEmpty, !normalizedLocalComputer.isEmpty, !isLocalDevice(dev) {
-                                result.remoteDevice = dev
-                                break
-                            }
+                    result.device.observe(nil)
+                    for peer in siblings where !CFEqual(peer, el) {
+                        let role = str(peer, "AXRole")
+                        guard chipLabelRoles.contains(role) else { continue }
+                        let placeholder = str(peer, "AXPlaceholderValue").trimmingCharacters(in: .whitespacesAndNewlines)
+                        for key in ["AXValue", "AXTitle", "AXDescription"] {
+                            let text = str(peer, key).trimmingCharacters(in: .whitespacesAndNewlines)
+                            result.device.observeChipPeer(role: role, text: text, placeholder: placeholder)
                         }
-                        if result.remoteDevice != nil { break }
                     }
                 } else if retryBannerLabels.contains(name) {
-                    for peer in siblings {
-                        for cand in [str(peer, "AXValue"), str(peer, "AXTitle"), str(peer, "AXDescription")] {
-                            let trimmed = cand.trimmingCharacters(in: .whitespacesAndNewlines)
-                            for prefix in unreachablePrefixes where trimmed.hasPrefix(prefix) {
-                                let dev = normalizeDeviceName(String(trimmed.dropFirst(prefix.count)))
-                                if dev.isEmpty || !isLocalDevice(dev) {
-                                    result.remoteDevice = dev.isEmpty ? "远程Mac" : dev
-                                    break
-                                }
+                    for peer in siblings where chipLabelRoles.contains(str(peer, "AXRole")) {
+                        for key in ["AXValue", "AXTitle", "AXDescription"] {
+                            let text = str(peer, key).trimmingCharacters(in: .whitespacesAndNewlines)
+                            for prefix in unreachablePrefixes where text.hasPrefix(prefix) {
+                                result.device.observe(String(text.dropFirst(prefix.count)))
                             }
-                            if result.remoteDevice != nil { break }
                         }
-                        if result.remoteDevice != nil { break }
                     }
                 } else if !nowInScroll, name.count <= 160 {
                     let help = str(el, "AXHelp").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if remoteBadgeHints.contains(help) {
-                        let dev = parseRemoteBadgeSummary(desc) ?? parseRemoteBadgeSummary(title) ?? extractDeviceBeforeComma(name)
-                        result.remoteDevice = dev.isEmpty ? "远程设备" : dev
-                    } else if let dev = parseConnectedDevice(help) {
-                        // ACTIONS_BAR_REMOTE_DEVICE_BADGE_TOOLTIP 仅在非本机的远程设备徽章上出现
-                        result.remoteDevice = dev
-                    } else if let dev = parseRemoteBadgeSummary(desc) ?? parseRemoteBadgeSummary(title) {
-                        result.remoteDevice = dev
-                    } else if let dev = parseConnectedDevice(desc) ?? parseConnectedDevice(title),
-                              !normalizedLocalComputer.isEmpty, !isLocalDevice(dev) {
-                        result.remoteDevice = dev
+                    if let dev = parseRemoteBadgeSummary(desc) ?? parseRemoteBadgeSummary(title)
+                        ?? parseConnectedDevice(help) ?? parseConnectedDevice(desc) ?? parseConnectedDevice(title) {
+                        result.device.observe(dev)
+                    } else if remoteBadgeHints.contains(help) {
+                        result.device.observe(extractDeviceBeforeComma(name))
                     }
                 }
             }
-        } else if onlyCurrentComputer, result.remoteDevice == nil, outlineBounds == nil, !nowInScroll,
+        } else if onlyCurrentComputer, outlineBounds == nil, !nowInScroll,
                   role == "AXStaticText" || role == "AXGroup" || role == "AXImage",
                   let wy = winTopY, let ep = point(el), ep.y >= wy - 10, ep.y <= wy + 140 {
-            for cand in [str(el, "AXDescription"), str(el, "AXValue"), str(el, "AXTitle")] {
-                let trimmed = cand.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty { continue }
-                if let dev = parseRemoteBadgeSummary(trimmed) {
-                    result.remoteDevice = dev
-                    break
-                }
-                if let dev = parseConnectedDevice(trimmed), !normalizedLocalComputer.isEmpty, !isLocalDevice(dev) {
-                    result.remoteDevice = dev
-                    break
+            for key in ["AXDescription", "AXValue", "AXTitle"] {
+                let text = str(el, key).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let dev = parseRemoteBadgeSummary(text) ?? parseConnectedDevice(text) {
+                    result.device.observe(dev)
                 }
             }
         }
@@ -484,20 +511,116 @@ func retryInterval(for missCount: Int) -> TimeInterval {
     return min(base * 5, 300)
 }
 
+func recordMiss(_ target: SidebarSession, reason: String) {
+    let misses = (sessionAttempts[target.key]?.missCount ?? 0) + 1
+    sessionAttempts[target.key] = SessionAttempt(lastTime: Date(), missCount: misses)
+    log("  MISS \(reason) [\(target.title.prefix(50))]（冷却 \(Int(retryInterval(for: misses)))s）")
+}
+
+enum SwitchMethod: String {
+    case press = "AXPress"
+    case selectRow = "AXSelectedRows"
+}
+
+func switchAction(_ session: SidebarSession, method: SwitchMethod) -> AXError {
+    if let id = session.identifier, str(session.el, "AXIdentifier") != id { return .invalidUIElement }
+    if method == .press { return AXUIElementPerformAction(session.el, "AXPress" as CFString) }
+
+    // 只选择刚刚匹配的会话按钮所属的行，不能用旧行号（列表可能在重排）。
+    var child = session.el
+    for _ in 0..<6 {
+        guard let parent = attr(child, "AXParent"), CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
+        let element = parent as! AXUIElement
+        if str(child, "AXRole") == "AXRow", CFEqual(element, session.outline) {
+            var writable: DarwinBoolean = false
+            guard AXUIElementIsAttributeSettable(element, "AXSelectedRows" as CFString, &writable) == .success,
+                  writable.boolValue else { return .attributeUnsupported }
+            return AXUIElementSetAttributeValue(element, "AXSelectedRows" as CFString, [child] as CFArray)
+        }
+        child = element
+    }
+    return .invalidUIElement
+}
+
+// AXPress 可能返回失败但界面已切换，也可能返回成功而选中项没有变化。
+// 每次操作后都从新快照验证结果，只有仍在原会话时才重试，避免覆盖用户的手动切换。
+func navigate(to target: SidebarSession, from source: SidebarSession?, restoring: Bool,
+              read: () -> WindowScan, perform: (SidebarSession, SwitchMethod) -> Void) -> Bool {
+    var sidebar = read()
+    let methods: [SwitchMethod] = [.press, .press, .selectRow]
+    for (index, method) in methods.enumerated() {
+        if sidebar.confirms(target) { return restoring || index > 0 }
+        guard let fresh = sidebar.uniqueSession(target), restoring || fresh.flagged,
+              !fresh.selected, method != .selectRow || fresh.identifier != nil else { return false }
+        if let source = source {
+            guard sidebar.confirms(source) else { return false }
+        } else if sidebar.sidebarSessions.contains(where: { $0.selected }) {
+            return false
+        }
+        perform(fresh, method)
+        sidebar = read()
+    }
+    return sidebar.confirms(target)
+}
+
+func readSidebar(_ session: SidebarSession, window: AXUIElement) -> WindowScan {
+    let sidebar = scanWindow(session.outline, collectFlags: true)
+    // 窗口重绘时整个 AXOutline 也可能被替换。
+    return sidebar.sidebarSessions.isEmpty ? scanWindow(window, collectFlags: true) : sidebar
+}
+
+func switchSession(to target: SidebarSession, from source: SidebarSession?, in window: AXUIElement,
+                   restoring: Bool = false) -> Bool {
+    let tag = restoring ? "切回" : "跳转"
+    return navigate(to: target, from: source, restoring: restoring, read: {
+        if FileManager.default.fileExists(atPath: stopPath) { return WindowScan() }
+        return readSidebar(target, window: window)
+    }, perform: { session, method in
+        let err = switchAction(session, method: method)
+        let status = err == .success ? "ok" : "err(\(err.rawValue))"
+        log("  \(tag) \(method.rawValue) -> \(status)")
+        Thread.sleep(forTimeInterval: TimeInterval(max(switchWaitMs, 400)) / 1000)
+    })
+}
+
+enum JumpResult: Equatable {
+    case interrupted, remote(String), pressed, missed(String)
+}
+
+// scan 返回 nil 表示当前选中项已改变或无法核实，此时既不审批也不自动切回。
+func checkAfterJump(scan: (Int) -> WindowScan?, approve: ([(AXUIElement, String)]) -> Bool) -> JumpResult {
+    var device = DeviceScope.unmarked
+    var attempted = false
+    for delayMs in [0, 700, 900, 1100] {
+        guard let current = scan(delayMs) else { return .interrupted }
+        device.updateAfterJump(current.device)
+        if case let .remote(name) = device { return .remote(name) }
+        guard device.mayApprove, !current.allowButtons.isEmpty else { continue }
+        attempted = true
+        if approve(current.allowButtons) { return .pressed }
+    }
+    if device == .unresolved { return .missed("设备归属未确认") }
+    return .missed(attempted ? "未确认按钮点击成功" : "未发现允许按钮")
+}
+
 @discardableResult
 func pressButtons(_ buttons: [(AXUIElement, String)], pid: Int32, tag: String) -> Bool {
     var did = false
     for (el, t) in buttons {
+        if FileManager.default.fileExists(atPath: stopPath) { break }
         let key = "\(pid)|\(t)"
         if let last = lastPress[key], Date().timeIntervalSince(last) < 1.0 { continue }
         lastPress[key] = Date()
         let err = AXUIElementPerformAction(el, "AXPress" as CFString)
         log("PRESS[\(tag)] [\(t)] -> \(err == .success ? "ok" : "err(\(err.rawValue))")")
-        did = true
+        if err == .success { did = true }
     }
     return did
 }
 
+#if TESTING
+runTests()
+#else
 rotateLogIfNeeded()
 
 // macOS 启动/登录瞬间 TCC 可能尚未就绪，AXIsProcessTrusted() 一旦在同进程返回 false 会被缓存。
@@ -544,20 +667,23 @@ if probe {
         guard let wins = attr(ax, "AXWindows") as? [AXUIElement] else { continue }
         for (idx, w) in wins.enumerated() {
             let scan = scanWindow(w, collectFlags: true)
-            if let remote = scan.remoteDevice {
+            if case let .remote(remote) = scan.device {
                 log("  🖥️ 窗口#\(idx + 1): 非本机任务（设备=[\(remote)]，自动允许已拦截）")
+            } else if scan.device == .unresolved {
+                log("  ⏸ 窗口#\(idx + 1): 设备归属未确认（暂缓自动批准）")
             } else {
                 log("  💻 窗口#\(idx + 1): 本机任务（允许自动批准）")
             }
             if let active = scan.activeSession {
-                log("  📌 当前选中会话: \(active.key.prefix(50))")
+                log("  📌 当前选中会话: \(active.title.prefix(50))")
             }
             for item in scan.flaggedSessions {
                 let selTag = item.selected ? " [当前选中]" : ""
-                log("  🚩 \(item.name.prefix(50))\(selTag) @(\(Int(item.point.x)),\(Int(item.point.y)))")
+                let location = point(item.el).map { " @(\(Int($0.x)),\(Int($0.y)))" } ?? ""
+                log("  🚩 \(item.title.prefix(50))\(selTag)\(location)")
             }
             for (_, t) in scan.allowButtons {
-                let actionTag = (scan.remoteDevice == nil) ? "✅ 允许按钮" : "⏭️ 非本机跳过按钮"
+                let actionTag = scan.device.mayApprove ? "✅ 允许按钮" : "⏭️ 已拦截按钮"
                 log("  \(actionTag): \(t.prefix(50))")
             }
         }
@@ -596,27 +722,34 @@ while true {
                 let scan = scanWindow(w, collectFlags: true)
 
                 // 1) 当前会话若属于非当前电脑 → 绝不点击允许按钮，并把当前选中的带旗项记入远程跳过缓存。
-                if let remote = scan.remoteDevice {
-                    for item in scan.flaggedSessions where item.selected {
-                        remoteSessions[item.key] = RemoteSessionEntry(device: remote, detectedAt: now)
+                if !scan.device.mayApprove {
+                    let skip: String
+                    if case let .remote(remote) = scan.device {
+                        skip = "SKIP[当前-非本机] 设备=[\(remote)]"
+                        if let active = scan.activeSession, active.flagged {
+                            remoteSessions[active.key] = RemoteSessionEntry(device: remote, detectedAt: now)
+                        }
+                    } else {
+                        skip = "SKIP[当前-设备归属未确认]"
                     }
                     if !scan.allowButtons.isEmpty {
-                        let skipKey = "\(pid)|\(remote)"
+                        let skipKey = "\(pid)|\(skip)"
                         if lastRemoteSkipLog[skipKey].map({ now.timeIntervalSince($0) >= 30.0 }) ?? true {
                             lastRemoteSkipLog[skipKey] = now
-                            log("SKIP[当前-非本机] 设备=[\(remote)] 本机=[\(localComputerName)] 跳过 \(scan.allowButtons.count) 个按钮")
+                            log("\(skip) 本机=[\(localComputerName)] 跳过 \(scan.allowButtons.count) 个按钮")
                         }
                     }
-                } else if pressButtons(scan.allowButtons, pid: pid, tag: "当前") {
+                } else if !scan.allowButtons.isEmpty {
+                    pressButtons(scan.allowButtons, pid: pid, tag: "当前")
                     continue
                 }
 
                 // 2) 当前无可执行本机按钮 → 从带旗会话中挑选未标记为远程且已过冷却期的一项跳进去检查。
                 guard !scan.flaggedSessions.isEmpty else { continue }
-                var chosen: FlaggedSession?
+                var chosen: SidebarSession?
                 var oldest = now
                 for item in scan.flaggedSessions {
-                    if item.selected && scan.remoteDevice != nil { continue }
+                    if item.selected { continue }
                     if let rem = remoteSessions[item.key],
                        now.timeIntervalSince(rem.detectedAt) < TimeInterval(remoteSkipSec) {
                         continue
@@ -632,41 +765,36 @@ while true {
                     }
                 }
                 guard let target = chosen else { continue }
-                let previousSession = (scan.activeSession?.key != target.key) ? scan.activeSession : nil
+                let previousSession = scan.activeSession
 
-                log("FLAG 跳转 [\(target.key.prefix(50))]")
-                let jr = AXUIElementPerformAction(target.el, "AXPress" as CFString)
-                log("  跳转 AXPress -> \(jr == .success ? "ok" : "err(\(jr.rawValue))")")
-                guard jr == .success else {
-                    let newMiss = (sessionAttempts[target.key]?.missCount ?? 0) + 1
-                    sessionAttempts[target.key] = SessionAttempt(lastTime: Date(), missCount: newMiss)
+                log("FLAG 跳转 [\(target.title.prefix(50))]")
+                guard switchSession(to: target, from: previousSession, in: w) else {
+                    recordMiss(target, reason: "无法确认跳转")
                     continue
                 }
+                log("  已核实目标会话选中 [\(target.title.prefix(50))]")
 
                 // 3) 渐进等待并重扫该窗口正文与顶栏设备标识；一旦发现是非当前电脑的任务立即终止并缓存跳过。
-                let waitDelaysMs: [Int] = [max(switchWaitMs, 400), 700, 900, 1100]
-                var hitAfterJump = false
-                var skippedRemote: String? = nil
-                for delayMs in waitDelaysMs {
+                let result = checkAfterJump(scan: { delayMs in
                     Thread.sleep(forTimeInterval: TimeInterval(delayMs) / 1000.0)
                     let rescan = scanWindow(w, collectFlags: false)
-                    if let remote = rescan.remoteDevice {
-                        skippedRemote = remote
-                        break
-                    }
-                    if pressButtons(rescan.allowButtons, pid: pid, tag: "跳转后") {
-                        hitAfterJump = true
-                        break
-                    }
-                }
+                    guard readSidebar(target, window: w).confirms(target) else { return nil }
+                    return rescan
+                }, approve: { buttons in
+                    pressButtons(buttons, pid: pid, tag: "跳转后")
+                })
 
                 let restoreTag: String
-                if let remote = skippedRemote {
+                switch result {
+                case .interrupted:
+                    recordMiss(target, reason: "目标不再选中，取消确认和切回")
+                    continue
+                case let .remote(remote):
                     remoteSessions[target.key] = RemoteSessionEntry(device: remote, detectedAt: Date())
                     sessionAttempts.removeValue(forKey: target.key)
-                    log("SKIP[跳转后-非本机] [\(target.key.prefix(50))] 设备=[\(remote)] 本机=[\(localComputerName)]（\(remoteSkipSec)s 内不再跳转）")
+                    log("SKIP[跳转后-非本机] [\(target.title.prefix(50))] 设备=[\(remote)] 本机=[\(localComputerName)]（\(remoteSkipSec)s 内不再跳转）")
                     restoreTag = "非本机切回"
-                } else if hitAfterJump {
+                case .pressed:
                     sessionAttempts.removeValue(forKey: target.key)
                     remoteSessions.removeValue(forKey: target.key)
                     // 留出 300ms 让 Gemini.app 提交确认卡片动作后再切回原会话
@@ -674,27 +802,14 @@ while true {
                         Thread.sleep(forTimeInterval: 0.3)
                     }
                     restoreTag = "批准后切回"
-                } else {
-                    let newMiss = (sessionAttempts[target.key]?.missCount ?? 0) + 1
-                    sessionAttempts[target.key] = SessionAttempt(lastTime: Date(), missCount: newMiss)
-                    log("  MISS 未发现允许按钮 [\(target.key.prefix(50))]（冷却 \(Int(retryInterval(for: newMiss)))s）")
+                case let .missed(reason):
+                    recordMiss(target, reason: reason)
                     restoreTag = "未命中切回"
                 }
 
                 if returnToPreviousSession, let prev = previousSession {
-                    var br = AXUIElementPerformAction(prev.el, "AXPress" as CFString)
-                    if br != .success {
-                        let fallbackScan = scanWindow(w, collectFlags: true)
-                        let prevBase = baseSessionTitle(prev.key)
-                        if let matched = fallbackScan.sidebarSessions.first(where: { $0.key == prev.key })
-                            ?? fallbackScan.sidebarSessions.first(where: { baseSessionTitle($0.key) == prevBase }) {
-                            br = AXUIElementPerformAction(matched.el, "AXPress" as CFString)
-                        }
-                    }
-                    log("  BACK[\(restoreTag)] [\(prev.key.prefix(50))] -> \(br == .success ? "ok" : "err(\(br.rawValue))")")
-                    if br == .success {
-                        Thread.sleep(forTimeInterval: TimeInterval(max(switchWaitMs, 500)) / 1000.0)
-                    }
+                    let restored = switchSession(to: prev, from: target, in: w, restoring: true)
+                    log("  BACK[\(restoreTag)] [\(prev.title.prefix(50))] -> \(restored ? "ok" : "未确认切回")")
                 }
             }
         }
@@ -703,3 +818,4 @@ while true {
     if ticks % heartbeatTicks == 0 { log("HEARTBEAT 运行中") }
     Thread.sleep(forTimeInterval: 0.4)
 }
+#endif
