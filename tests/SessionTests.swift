@@ -18,9 +18,9 @@ func runTests() {
         return result
     }
     func decision(_ name: String, _ peers: ApprovalGroup, id: String? = nil, enabled: Bool = true,
-                  network: Bool = false, actions: Set<String> = configuredActions) -> ApprovalDecision {
+                  actions: Set<String> = configuredActions) -> ApprovalDecision {
         approvalDecision(name: name, id: id ?? "tab_stop_" + name, enabled: enabled,
-                         group: peers, actions: actions, remoteNetworkAllowed: network)
+                         group: peers, actions: actions)
     }
     let chat = "在此对话中允许"
     let labels = ["不允许", "允许一次", chat]
@@ -47,9 +47,27 @@ func runTests() {
     }
     var networkGroup = chatGroup
     networkGroup.inspect(role: "AXHeading", text: "Let Gemini run this task on a remote computer with network access?")
-    check(decision(chat, networkGroup) == .manualRemoteNetwork, "单独识别远程联网风险提示")
+    check(onlyCurrentComputer && allowChatRemoteNetwork, "无配置时默认仅限本机并开启对话内远程联网授权")
+    check(decision(chat, networkGroup) == .press, "默认批准本机会话的远程联网对话授权")
+    check(labels.allSatisfy { decision($0, networkGroup, actions: ["允许一次"]) != .press },
+          "旧动作列表未启用对话授权时不点击联网卡片")
+    applyConfiguration("ALLOW_CHAT_REMOTE_NETWORK=0")
+    check(onlyCurrentComputer && decision(chat, networkGroup) == .manualRemoteNetwork, "保留旧配置的手动联网确认")
     check(decision("允许一次", networkGroup) == .ignore, "不能绕过远程联网提示改点允许一次")
-    check(decision(chat, networkGroup, network: true) == .press, "已配置的远程联网授权")
+    check(decision(chat, chatGroup) == .press, "关闭远程联网授权不影响本机权限卡")
+
+    // 从两个开关都关闭的状态读取安装模板，避免内置默认值掩盖模板缺项。
+    let defaultActions = allowNeedleRaw
+    applyConfiguration("ONLY_CURRENT_COMPUTER=0")
+    let template = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("config/gemini-allow.conf.example")
+    guard let example = try? String(contentsOf: template, encoding: .utf8) else {
+        preconditionFailure("无法读取安装模板 \(template.path)")
+    }
+    applyConfiguration(example)
+    check(onlyCurrentComputer && allowChatRemoteNetwork, "安装模板与内置授权范围一致")
+    check(allowNeedleRaw == defaultActions, "安装模板与内置动作列表一致")
+    check(decision(chat, networkGroup) == .press, "安装模板开启远程联网对话授权")
     var loading = group(["允许一次", "拒绝"])
     loading.inspect(role: "AXStaticText", text: "允许 Gemini 在可联网的远程电脑上运行任务吗？")
     check(decision("允许一次", loading) == .manualRemoteNetwork, "远程联网卡片尚在加载时不点击普通按钮")
@@ -178,9 +196,10 @@ func runTests() {
                expected: .remote("Other"), clicks: 0)
     verifyPoll([WindowScan(allowButtons: [(element, chat)], device: .local)], expected: .pressed, clicks: 1)
     // 开启本机会话的远程联网授权后，设备归属仍须独立判断。
-    let networkButtons = labels.filter { decision($0, networkGroup, network: true) == .press }
+    let networkButtons = labels.filter { decision($0, networkGroup) == .press }
     check(networkButtons == [chat], "远程联网卡仅选择对话授权")
     let networkCard = networkButtons.map { (element, $0) }
+    verifyPoll([WindowScan(allowButtons: networkCard, device: .local)], expected: .pressed, clicks: 1)
     verifyPoll([WindowScan(allowButtons: networkCard, device: .unmarked)], expected: .pressed, clicks: 1)
     verifyPoll([WindowScan(allowButtons: networkCard, device: .remote("Other"))],
                expected: .remote("Other"), clicks: 0)

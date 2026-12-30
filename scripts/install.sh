@@ -23,6 +23,8 @@ if [ ! -f "$CONF_FILE" ]; then
 else
     echo "配置文件已存在，保持原样: $CONF_FILE"
 fi
+echo "默认会为本机会话自动允许 Gemini 在可联网的远程电脑上运行任务。"
+echo "如需手动确认，请在 $CONF_FILE 中设置 ALLOW_CHAT_REMOTE_NETWORK=0 并重启服务。"
 
 echo "=== [3/5] 安装 LaunchAgent 服务 ==="
 mkdir -p "$LAUNCH_AGENTS_DIR" "$LOG_DIR"
