@@ -146,6 +146,18 @@ test -e "$support/PAUSED" && echo 'GeminiAutoConsent 已暂停'
 grep '已自动点击' "$support/logs/consent.log" | tail -5 | cut -d '|' -f1
 ```
 
+如果只保留 `gemini-allow`，可对使用默认服务名安装的 GeminiAutoConsent 执行以下操作。先禁用登录自启，再停止当前进程，避免 `KeepAlive` 将它重新拉起。程序、规则和日志都会保留。
+
+```bash
+domain="gui/$(id -u)"
+launchctl disable "$domain/local.gemini.autoconsent"
+launchctl bootout "$domain/local.gemini.autoconsent"
+launchctl print-disabled "$domain" | grep -F 'local.gemini.autoconsent'
+launchctl print "$domain/local.gemini-allow" | grep -E 'state =|pid ='
+```
+
+如需恢复 GeminiAutoConsent，先用 `launchctl enable "gui/$(id -u)/local.gemini.autoconsent"` 重新启用，再用 `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.gemini.autoconsent.plist"` 加载服务。恢复前请留意两套工具同时点击的风险。
+
 ### 自定义配置 (`~/.gemini-allow.conf`)
 
 未配置的选项使用默认值。修改后按上面的步骤重启服务以重新读取配置。
