@@ -19,7 +19,7 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 
 ## 核心特性
 
-- 🎯 **按钮识别**：新版 Gemini 的“允许”按钮只提供短标签，需同时匹配 `tab_stop_允许` 标识和同一容器内的“拒绝”按钮。旧版仍按带快捷键的描述匹配。排除词只检查按钮文字，服务不会审核命令内容。
+- 🎯 **按钮识别**：在本机权限卡上优先点击“在此对话中允许”，同一张卡片不会再点“允许一次”或“始终允许”。新按钮须匹配 `tab_stop_在此对话中允许` 和同组的“不允许”或“拒绝”按钮。普通“允许”仍按原规则识别。服务不会审核命令内容。
 - 💻 **仅限本机任务保护**：自动获取当前 Mac 系统名称（`SCDynamicStoreCopyComputerName`），并识别会话顶栏远程设备徽章、任务栏设备状态、输入栏设备芯片及远程设备断连横幅。遇到非当前电脑的任务时拒绝点击「允许」并缓存屏蔽该带旗会话，防止多设备同账号下跨机误点导致任务出错。
 - 🚩 **多会话自动跳转与无缝回退**：扫描 UI 树中带有「需要注意」标记的红色旗帜会话，优先处理当前会话；当前会话无待办时自动跳转至带旗会话处理（批准本机任务、跳过非本机任务或冷却无按钮异常），随后自动切回跳转前正在浏览的原会话。
 - 🔕 **侧栏切换验证**：通过 macOS 辅助功能点击会话按钮。若未切换，重新定位后重试一次，必要时用 `AXSelectedRows` 选择对应行。每次都核对会话按钮的选中状态。全程不移动鼠标或模拟键盘输入。
@@ -139,6 +139,7 @@ grep -E 'START|WAIT |PAUSED|RESUME|FLAG 跳转|AXPress|AXSelectedRows|已核实|
 | `MISS 无法确认跳转` | 没有核实目标会话已选中，跳过本轮审批。默认连续失败后分别等待 60、120、300 秒再试。 |
 | `SKIP[跳转后-非本机]` | 识别到其他电脑，默认 30 分钟内不再自动跳入。可对照日志里的设备名和 Gemini 的设备标记。 |
 | `设备归属未确认` | 检测到设备控件，但没有读到可靠名称。服务暂缓确认，按普通重试间隔复查，不写入远程设备缓存。 |
+| `远程联网授权需手动确认` | 卡片提示 Gemini 会在远程电脑执行任务。默认留给用户决定，服务也会跳过同卡的“允许一次”。 |
 | `目标不再选中` | 处理期间选中项改变或无法核实。服务停止本轮审批和切回，避免打断手动切换。 |
 | `MISS 未发现允许按钮` | 跳转后多次扫描仍未匹配到可点击的确认按钮。检查会话是否在等待其他操作。 |
 | `CLEAR 红旗已消失` | 本次检查中看到目标会话的红旗消失，未命中不计入冷却。这条记录不能证明服务点击了按钮。 |
@@ -176,9 +177,15 @@ launchctl print "$domain/local.gemini-allow" | grep -E 'state =|pid ='
 
 未配置的选项使用默认值。修改后按上面的步骤重启服务以重新读取配置。
 
+旧配置中的 `ALLOW_NEEDLE` 会覆盖默认动作。升级时可在该行末尾加上 `|在此对话中允许`，英文界面加上 `|Allow for this chat`。对话授权可能覆盖该对话之后的同类请求。即使当前会话没有绑定其他 Mac，Gemini 也可能单独请求使用能联网的远程电脑，并在远端保存文件和代码。保留 `ALLOW_CHAT_REMOTE_NETWORK=0` 可手动处理这类提示。
+
 ```ini
 # 保留快捷键后缀以兼容旧版。新版会从这些配置项中提取对应动作，再校验按钮标识和同组拒绝按钮。
-ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return
+ALLOW_NEEDLE=在此对话中允许|Allow for this chat|在這個對話中允許|允許此對話使用|允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return
+
+# 对话授权涉及可联网的远程电脑时，默认留给用户确认。设为 1 会自动同意这类授权。
+# 该选项不改变 ONLY_CURRENT_COMPUTER 对绑定其他 Mac 的会话的限制。
+ALLOW_CHAT_REMOTE_NETWORK=0
 
 # 待办/异常会话标记
 FLAG_NEEDLE=需要注意|Needs attention|需要處理

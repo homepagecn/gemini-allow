@@ -9,6 +9,51 @@ func runTests() {
         checks += 1
     }
 
+    // 按真实 AXGroup 的控件顺序回放，不进行实际点击。
+    func group(_ labels: [String]) -> ApprovalGroup {
+        var result = ApprovalGroup()
+        for name in labels {
+            result.inspect(role: "AXButton", text: name, id: "tab_stop_" + name)
+        }
+        return result
+    }
+    func decision(_ name: String, _ peers: ApprovalGroup, id: String? = nil, enabled: Bool = true,
+                  network: Bool = false, actions: Set<String> = configuredActions) -> ApprovalDecision {
+        approvalDecision(name: name, id: id ?? "tab_stop_" + name, enabled: enabled,
+                         group: peers, actions: actions, remoteNetworkAllowed: network)
+    }
+    let chat = "在此对话中允许"
+    let labels = ["不允许", "允许一次", chat]
+    let chatGroup = group(labels)
+    check(labels.filter { decision($0, chatGroup) == .press } == [chat], "真实三按钮卡片只点对话授权")
+    let oldGroup = group(["拒绝", "允许", chat])
+    check(decision("允许", oldGroup) == .ignore && decision(chat, oldGroup) == .press, "对话授权优先于普通允许")
+    check(decision("允许", group(["拒绝", "允许"])) == .press, "原有普通卡片仍可用")
+    check(decision("允许一次", group(["不允许", "允许一次"])) == .ignore, "不扩大普通卡片的匹配条件")
+    check(decision(chat, chatGroup, actions: ["允许一次"]) == .ignore, "尊重自定义动作列表")
+    check(decision(chat, chatGroup, id: "markdown") == .ignore, "正文同名不点击")
+    check(decision(chat, chatGroup, enabled: false) == .ignore, "禁用按钮不点击")
+    check(decision(chat, group([chat])) == .ignore, "缺少同组否定按钮不点击")
+    var invalid = group([chat])
+    invalid.inspect(role: "AXStaticText", text: "不允许", id: "tab_stop_不允许")
+    invalid.inspect(role: "AXButton", text: "不允许", id: "tab_stop_拒绝")
+    check(decision(chat, invalid) == .ignore, "否定按钮必须同时匹配角色、文字和标识")
+    check(decision("始终允许，键盘快捷键为 Command Return", oldGroup) == .ignore, "不允许永久授权")
+    check(decision("说明：在此对话中允许，键盘快捷键为 Command Return", ApprovalGroup()) == .ignore,
+          "不以旧版快捷键子串误认对话授权")
+    check(decision("允许，键盘快捷键为 Command Return", ApprovalGroup()) == .press, "普通旧版快捷键仍可用")
+    for (deny, allow) in [("Don’t allow", "Allow for this chat"), ("不允許", "在這個對話中允許"), ("不允許", "允許此對話使用")] {
+        check(decision(allow, group([deny, allow])) == .press, "匹配本地化对话授权 \(allow)")
+    }
+    var networkGroup = chatGroup
+    networkGroup.inspect(role: "AXHeading", text: "Let Gemini run this task on a remote computer with network access?")
+    check(decision(chat, networkGroup) == .manualRemoteNetwork, "单独识别远程联网风险提示")
+    check(decision("允许一次", networkGroup) == .ignore, "不能绕过远程联网提示改点允许一次")
+    check(decision(chat, networkGroup, network: true) == .press, "已配置的远程联网授权")
+    var loading = group(["允许一次", "拒绝"])
+    loading.inspect(role: "AXStaticText", text: "允许 Gemini 在可联网的远程电脑上运行任务吗？")
+    check(decision("允许一次", loading) == .manualRemoteNetwork, "远程联网卡片尚在加载时不点击普通按钮")
+
     let local = "Dev's iMac"
     var device = DeviceScope.unmarked
     check(device.mayApprove, "无设备标识的普通会话")
@@ -127,6 +172,11 @@ func runTests() {
     verifyPoll([pending, ready], expected: .pressed, clicks: 1)
     verifyPoll([pending, WindowScan(allowButtons: card)], expected: .missed("设备归属未确认"), clicks: 0)
     verifyPoll([pending, remote, ready], expected: .remote("Other"), clicks: 0)
+    verifyPoll([WindowScan(allowButtons: [(element, chat)], manualRemoteNetwork: true)],
+               expected: .missed("远程联网授权需手动确认"), clicks: 0)
+    verifyPoll([WindowScan(allowButtons: [(element, chat)], device: .remote("Other"))],
+               expected: .remote("Other"), clicks: 0)
+    verifyPoll([WindowScan(allowButtons: [(element, chat)], device: .local)], expected: .pressed, clicks: 1)
     verifyPoll([WindowScan(), nil, ready], expected: .interrupted, clicks: 0)
     verifyPoll([WindowScan()], expected: .missed("未发现允许按钮"), clicks: 0)
     verifyPoll([ready, WindowScan()], expected: .missed("未确认按钮点击成功"), clicks: 1, succeeds: false)

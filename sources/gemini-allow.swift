@@ -39,7 +39,8 @@ let isLaunchd = (ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] != nil)
 let probe = CommandLine.arguments.contains("--probe")
 
 // 默认值，实际从 ~/.gemini-allow.conf 读取；改配置不必重编译。支持用 `|` 分隔多个匹配特征。
-var allowNeedleRaw = "允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return"
+var allowNeedleRaw = "在此对话中允许|Allow for this chat|在這個對話中允許|允許此對話使用|允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return"
+var allowChatRemoteNetwork = false
 var flagNeedleRaw = "需要注意|Needs attention|需要處理"
 var sessionRetrySec = 60
 var remoteSkipSec = 1800
@@ -60,6 +61,8 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
         let val = String(parts[1]).trimmingCharacters(in: .whitespaces)
         switch key {
             case "ALLOW_NEEDLE" where !val.isEmpty: allowNeedleRaw = val
+            case "ALLOW_CHAT_REMOTE_NETWORK":
+                allowChatRemoteNetwork = ["1", "true", "yes", "on"].contains(val.lowercased())
             case "FLAG_NEEDLE" where !val.isEmpty: flagNeedleRaw = val
             case "SESSION_RETRY_SEC": if let n = Int(val), n > 0 { sessionRetrySec = n }
             case "REMOTE_SKIP_SEC": if let n = Int(val), n > 0 { remoteSkipSec = n }
@@ -96,37 +99,89 @@ let flagNeedles = flagNeedleRaw.split(separator: "|").map { $0.trimmingCharacter
 let denyWords = [
     "拒绝", "不允许", "取消", "删除", "安装", "以后再说",
     "Don't Allow", "Don’t Allow", "Deny", "Cancel", "Delete", "Install", "Not now",
-    "密码", "Password", "Keychain", "钥匙串", "设置", "Settings"
+    "密码", "Password", "Keychain", "钥匙串", "设置", "Settings",
+    "始终允许", "Always allow", "一律允許", "永遠允許"
 ]
 
 // 新版不再把快捷键读进 AXDescription。沿用配置中的动作范围，避免重新启用用户删掉的动作。
-let shortActions = ["允许", "允许一次", "继续", "Allow", "Allow once", "Continue"]
+let chatActions = ["在此对话中允许", "Allow for this chat", "在這個對話中允許", "允許此對話使用"]
+let shortActions = ["允许", "允许一次", "继续", "Allow", "Allow once", "Continue"] + chatActions
 let shortcutSuffixes = ["，键盘快捷键为 Command Return", ", keyboard shortcut Command Return"]
 let configuredActions = Set(shortActions.filter { action in
     allowNeedles.contains(action) || shortcutSuffixes.contains { allowNeedles.contains(action + $0) }
 })
 let legacyNeedles = allowNeedles.filter { !shortActions.contains($0) }
 
-func buttonName(_ el: AXUIElement) -> String {
-    let title = str(el, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
-    return title.isEmpty ? str(el, "AXDescription").trimmingCharacters(in: .whitespacesAndNewlines) : title
+func actionLabel(_ name: String) -> String {
+    guard let suffix = shortcutSuffixes.first(where: name.hasSuffix) else { return name }
+    return String(name.dropLast(suffix.count))
 }
 
-func isApprovalButton(_ el: AXUIElement, name: String, siblings: [AXUIElement]) -> Bool {
-    let isShort = configuredActions.contains(name)
-    guard isShort || legacyNeedles.contains(where: { name.contains($0) }),
-          !denyWords.contains(where: { name.localizedCaseInsensitiveContains($0) }),
-          (attr(el, "AXEnabled") as? Bool) != false else { return false }
-    if !isShort { return true }
+// 同一容器内只选一个授权范围。新卡片的否定按钮是“不允许”，不能据此放宽其他卡片的识别。
+struct ApprovalGroup {
+    var deny = false
+    var dontAllow = false
+    var chatLabel: String?
+    var remoteNetwork = false
 
-    // Gemini 也会把 Markdown 正文暴露为 AXButton。短标签必须与标识、同一容器里的拒绝按钮同时吻合。
-    guard str(el, "AXIdentifier") == "tab_stop_" + name else { return false }
-    return siblings.contains { peer in
-        let id = str(peer, "AXIdentifier")
-        guard ["tab_stop_拒绝", "tab_stop_Deny", "tab_stop_Reject"].contains(id),
-              str(peer, "AXRole") == "AXButton" else { return false }
-        return id == "tab_stop_" + buttonName(peer)
+    mutating func inspect(role: String, text: String, id: String = "") {
+        if role == "AXButton" {
+            let label = actionLabel(text)
+            guard id == "tab_stop_" + label else { return }
+            if ["拒绝", "拒絕", "Deny", "Reject"].contains(label) { deny = true }
+            if ["不允许", "不允許", "Don’t allow", "Don't allow", "Don’t Allow", "Don't Allow"].contains(label) {
+                dontAllow = true
+            }
+            if chatActions.contains(label) { chatLabel = label }
+        } else if role == "AXHeading" || role == "AXStaticText" {
+            // 此类提示的标题可能仍为英文，且不一定显示其他 Mac 的设备徽章。
+            let remote = ["remote computer", "remote machine", "远程电脑", "远程计算机", "远端电脑", "遠端電腦", "遙距電腦"]
+            if remote.contains(where: text.localizedCaseInsensitiveContains) { remoteNetwork = true }
+        }
     }
+}
+
+func approvalGroup(_ siblings: [AXUIElement]) -> ApprovalGroup {
+    var group = ApprovalGroup()
+    for peer in siblings {
+        let role = str(peer, "AXRole")
+        guard role == "AXButton" || role == "AXHeading" || role == "AXStaticText" else { continue }
+        let title = str(peer, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+        let desc = str(peer, "AXDescription").trimmingCharacters(in: .whitespacesAndNewlines)
+        if role == "AXButton" {
+            group.inspect(role: role, text: title.isEmpty ? desc : title, id: str(peer, "AXIdentifier"))
+        } else {
+            group.inspect(role: role, text: [title, desc, str(peer, "AXValue")].joined(separator: " "))
+        }
+    }
+    return group
+}
+
+enum ApprovalDecision { case ignore, press, manualRemoteNetwork }
+
+// 先筛选文字，只有候选按钮才发起额外的辅助功能查询。
+func approvalDecision(name: String, id: @autoclosure () -> String, enabled: @autoclosure () -> Bool,
+                      group: @autoclosure () -> ApprovalGroup, actions: Set<String> = configuredActions,
+                      remoteNetworkAllowed: Bool = allowChatRemoteNetwork) -> ApprovalDecision {
+    let label = actionLabel(name)
+    let isChat = chatActions.contains(label)
+    let isShort = actions.contains(name)
+    guard (isChat ? actions.contains(label) : isShort || legacyNeedles.contains(where: name.contains)),
+          !denyWords.contains(where: name.localizedCaseInsensitiveContains), enabled() else { return .ignore }
+
+    let peers = group()
+    if isChat {
+        guard id() == "tab_stop_" + label, peers.deny || peers.dontAllow else { return .ignore }
+        if peers.remoteNetwork && !remoteNetworkAllowed { return .manualRemoteNetwork }
+        return .press
+    }
+    // 即使普通按钮在遍历顺序中排在前面，也不对同一张卡片重复点击。
+    if let chat = peers.chatLabel, actions.contains(chat) || peers.remoteNetwork { return .ignore }
+    if chatActions.contains(where: name.contains) { return .ignore }
+    if isShort && (id() != "tab_stop_" + name || !peers.deny) { return .ignore }
+    // 标题已加载而对话授权按钮尚未出现时，也不能退回到普通“允许”。
+    if peers.remoteNetwork { return .manualRemoteNetwork }
+    return .press
 }
 
 let fmt = ISO8601DateFormatter()
@@ -219,6 +274,7 @@ struct SidebarSession {
 
 struct WindowScan {
     var allowButtons: [(AXUIElement, String)] = []
+    var manualRemoteNetwork = false
     var sidebarSessions: [SidebarSession] = []
     var device = DeviceScope.unmarked
 
@@ -435,8 +491,14 @@ func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
                             el: el, outline: outline, name: name, rawID: str(el, "AXIdentifier"),
                             buttonSelected: (attr(el, "AXSelected") as? Bool) == true, rowSelected: currentRowSelected))
                     }
-                } else if isApprovalButton(el, name: name, siblings: siblings) {
-                    result.allowButtons.append((el, name))
+                } else {
+                    switch approvalDecision(name: name, id: str(el, "AXIdentifier"),
+                                            enabled: (attr(el, "AXEnabled") as? Bool) != false,
+                                            group: approvalGroup(siblings)) {
+                    case .press: result.allowButtons.append((el, name))
+                    case .manualRemoteNetwork: result.manualRemoteNetwork = true
+                    case .ignore: break
+                    }
                 }
             }
 
@@ -636,6 +698,7 @@ func checkAfterJump(scan: (Int) -> WindowScan?, approve: ([(AXUIElement, String)
         guard let current = scan(delayMs) else { return .interrupted }
         device.updateAfterJump(current.device)
         if case let .remote(name) = device { return .remote(name) }
+        if current.manualRemoteNetwork { return .missed("远程联网授权需手动确认") }
         guard device.mayApprove, !current.allowButtons.isEmpty else { continue }
         attempted = true
         if approve(current.allowButtons) { return .pressed }
@@ -700,7 +763,7 @@ func targetApps() -> [NSRunningApplication] {
 }
 
 if probe {
-    log("PROBE：本机=[\(localComputerName)] 仅限本机=\(onlyCurrentComputer)")
+    log("PROBE：本机=[\(localComputerName)] 仅限本机=\(onlyCurrentComputer) 对话内远程联网=\(allowChatRemoteNetwork)")
     let t0 = Date()
     for app in targetApps() {
         let ax = AXUIElementCreateApplication(app.processIdentifier)
@@ -712,6 +775,8 @@ if probe {
                 log("  🖥️ 窗口#\(idx + 1): 非本机任务（设备=[\(remote)]，自动允许已拦截）")
             } else if scan.device == .unresolved {
                 log("  ⏸ 窗口#\(idx + 1): 设备归属未确认（暂缓自动批准）")
+            } else if scan.manualRemoteNetwork {
+                log("  ⏸ 窗口#\(idx + 1): 远程联网授权需手动确认（ALLOW_CHAT_REMOTE_NETWORK=0）")
             } else {
                 log("  💻 窗口#\(idx + 1): 本机任务（允许自动批准）")
             }
@@ -724,7 +789,7 @@ if probe {
                 log("  🚩 \(item.title.prefix(50))\(selTag)\(location)")
             }
             for (_, t) in scan.allowButtons {
-                let actionTag = scan.device.mayApprove ? "✅ 允许按钮" : "⏭️ 已拦截按钮"
+                let actionTag = scan.device.mayApprove && !scan.manualRemoteNetwork ? "✅ 允许按钮" : "⏭️ 已拦截按钮"
                 log("  \(actionTag): \(t.prefix(50))")
             }
         }
@@ -733,7 +798,7 @@ if probe {
     exit(0)
 }
 
-log("START computer=[\(localComputerName)] onlyCurrent=\(onlyCurrentComputer) returnPrev=\(returnToPreviousSession) targets=\(targetBundleIds.joined(separator: ",")) retry=\(sessionRetrySec)s remoteSkip=\(remoteSkipSec)s wait=\(switchWaitMs)ms")
+log("START computer=[\(localComputerName)] onlyCurrent=\(onlyCurrentComputer) chatRemoteNetwork=\(allowChatRemoteNetwork) returnPrev=\(returnToPreviousSession) targets=\(targetBundleIds.joined(separator: ",")) retry=\(sessionRetrySec)s remoteSkip=\(remoteSkipSec)s wait=\(switchWaitMs)ms")
 var ticks = 0
 var paused = false
 var retries = SessionRetries()
@@ -766,21 +831,23 @@ while true {
                 retries.observe(scan)
 
                 // 1) 当前会话若属于非当前电脑 → 绝不点击允许按钮，并把当前选中的带旗项记入远程跳过缓存。
-                if !scan.device.mayApprove {
+                if !scan.device.mayApprove || scan.manualRemoteNetwork {
                     let skip: String
                     if case let .remote(remote) = scan.device {
                         skip = "SKIP[当前-非本机] 设备=[\(remote)]"
                         if let active = scan.activeSession, active.flagged {
                             remoteSessions[active.key] = RemoteSessionEntry(device: remote, detectedAt: now)
                         }
+                    } else if scan.manualRemoteNetwork {
+                        skip = "SKIP[当前-远程联网授权需手动确认]"
                     } else {
                         skip = "SKIP[当前-设备归属未确认]"
                     }
-                    if !scan.allowButtons.isEmpty {
+                    if !scan.allowButtons.isEmpty || scan.manualRemoteNetwork {
                         let skipKey = "\(pid)|\(skip)"
                         if lastRemoteSkipLog[skipKey].map({ now.timeIntervalSince($0) >= 30.0 }) ?? true {
                             lastRemoteSkipLog[skipKey] = now
-                            log("\(skip) 本机=[\(localComputerName)] 跳过 \(scan.allowButtons.count) 个按钮")
+                            log("\(skip) 本机=[\(localComputerName)] 跳过 \(scan.allowButtons.count + (scan.manualRemoteNetwork ? 1 : 0)) 个按钮")
                         }
                     }
                 } else if !scan.allowButtons.isEmpty {
