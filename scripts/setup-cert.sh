@@ -4,11 +4,8 @@ set -euo pipefail
 # setup-cert.sh: 创建并导入固定的本地代码签名证书
 #
 # 背景与原理：
-# macOS TCC 辅助功能权限在默认 ad-hoc 签名下会绑定二进制的代码哈希（cdhash）。
-# 每次重新编译，哈希改变，TCC 授权就会失效，迫使用户每次都去「系统设置 > 辅助功能」重新授权。
-# 本脚本在本地登录钥匙串中生成并导入一个固定的自签名证书（gemini-allow-local-code-sign）。
-# 配合固定 identifier（local.gemini-allow）签名后，TCC 绑定的是 Designated Requirement
-# (identifier + 证书公钥指纹)，无论后续如何重编译代码，系统辅助功能授权永久生效，无需重复勾选。
+# 重新编译会改变临时签名程序的代码哈希（cdhash）。复用同一证书和 identifier
+# 可保持 Designated Requirement 一致。对 Gemini 的辅助功能授权仍由系统设置决定。
 
 SIGN_ID="gemini-allow-local-code-sign"
 KEYCHAIN="${KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}"

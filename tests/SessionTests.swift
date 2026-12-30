@@ -29,6 +29,13 @@ func runTests() {
     let oldGroup = group(["拒绝", "允许", chat])
     check(decision("允许", oldGroup) == .ignore && decision(chat, oldGroup) == .press, "对话授权优先于普通允许")
     check(decision("允许", group(["拒绝", "允许"])) == .press, "原有普通卡片仍可用")
+    let folder = group(["取消", "允许"])
+    check(decision("允许", folder) == .manual(.cancelAllow), "文件夹访问卡需要手动处理")
+    check(decision("允许", folder, network: true) == .manual(.cancelAllow), "远程联网选项不改变文件夹访问权限")
+    check(decision("允许", folder, id: "markdown") == .ignore, "同名正文不报告为授权卡")
+    check(decision("Allow", group(["Cancel", "Allow"])) == .manual(.cancelAllow), "识别英文取消和允许")
+    check(decision("允许，键盘快捷键为 Command Return", folder, id: "tab_stop_允许") == .manual(.cancelAllow),
+          "旧版快捷键不绕过取消卡片的手动确认")
     check(decision("允许一次", group(["不允许", "允许一次"])) == .ignore, "不扩大普通卡片的匹配条件")
     check(decision(chat, chatGroup, actions: ["允许一次"]) == .ignore, "尊重自定义动作列表")
     check(decision(chat, chatGroup, id: "markdown") == .ignore, "正文同名不点击")
@@ -47,12 +54,12 @@ func runTests() {
     }
     var networkGroup = chatGroup
     networkGroup.inspect(role: "AXHeading", text: "Let Gemini run this task on a remote computer with network access?")
-    check(decision(chat, networkGroup) == .manualRemoteNetwork, "单独识别远程联网风险提示")
+    check(decision(chat, networkGroup) == .manual(.remoteNetwork), "单独识别远程联网风险提示")
     check(decision("允许一次", networkGroup) == .ignore, "不能绕过远程联网提示改点允许一次")
     check(decision(chat, networkGroup, network: true) == .press, "已配置的远程联网授权")
     var loading = group(["允许一次", "拒绝"])
     loading.inspect(role: "AXStaticText", text: "允许 Gemini 在可联网的远程电脑上运行任务吗？")
-    check(decision("允许一次", loading) == .manualRemoteNetwork, "远程联网卡片尚在加载时不点击普通按钮")
+    check(decision("允许一次", loading) == .manual(.remoteNetwork), "远程联网卡片尚在加载时不点击普通按钮")
 
     let local = "Dev's iMac"
     var device = DeviceScope.unmarked
@@ -100,6 +107,26 @@ func runTests() {
     check(!device.mayApprove, "不放行已确认的远程会话")
 
     let element = AXUIElementCreateApplication(getpid())
+    // 主窗口可读、Mini Chat 未获授权。下一轮必须继续读取主窗口，且不反复请求被拒的进程。
+    var access = WindowAccess()
+    let start = Date(timeIntervalSince1970: 1000)
+    guard case .launcherDenied = access.read(launcherBundleID, at: start, query: { (nil, .apiDisabled) }) else {
+        preconditionFailure("Mini Chat 被拒不能导致整个服务重启")
+    }
+    let main = access.read(geminiBundleID, at: start.addingTimeInterval(1)) { ([element] as CFArray, .success) }
+    guard case let .windows(wins) = main else { preconditionFailure("必须继续扫描主窗口") }
+    check(wins.count == 1, "主窗口不受 Mini Chat 权限影响")
+    let cooling = access.read(launcherBundleID, at: start.addingTimeInterval(59)) {
+        preconditionFailure("冷却中不应重复查询 Mini Chat")
+    }
+    guard case let .windows(skipped) = cooling else { preconditionFailure("冷却期间不重复报告拒绝") }
+    check(skipped.isEmpty, "跳过未授权的辅助进程")
+    let recovered = access.read(launcherBundleID, at: start.addingTimeInterval(60)) { ([element] as CFArray, .success) }
+    guard case let .windows(mini) = recovered else { preconditionFailure("Mini Chat 授权后恢复读取") }
+    check(mini.count == 1, "冷却后重新探测 Mini Chat")
+    guard case .geminiDenied = access.read(geminiBundleID, at: start, query: { (nil, .apiDisabled) }) else {
+        preconditionFailure("主程序被拒仍需明确提示授权")
+    }
     func item(_ id: String, _ title: String, selected: Bool = false, row: Bool = false) -> SidebarSession {
         SidebarSession(el: element, outline: element, name: title,
                        rawID: id.isEmpty ? "" : "sidebar.conversation." + id,
@@ -172,8 +199,10 @@ func runTests() {
     verifyPoll([pending, ready], expected: .pressed, clicks: 1)
     verifyPoll([pending, WindowScan(allowButtons: card)], expected: .missed("设备归属未确认"), clicks: 0)
     verifyPoll([pending, remote, ready], expected: .remote("Other"), clicks: 0)
-    verifyPoll([WindowScan(allowButtons: [(element, chat)], manualRemoteNetwork: true)],
+    verifyPoll([WindowScan(allowButtons: [(element, chat)], manualReason: .remoteNetwork)],
                expected: .missed("远程联网授权需手动确认"), clicks: 0)
+    verifyPoll([WindowScan(allowButtons: card, manualReason: .cancelAllow), ready],
+               expected: .missed("「取消 / 允许」卡片需手动确认"), clicks: 0)
     verifyPoll([WindowScan(allowButtons: [(element, chat)], device: .remote("Other"))],
                expected: .remote("Other"), clicks: 0)
     verifyPoll([WindowScan(allowButtons: [(element, chat)], device: .local)], expected: .pressed, clicks: 1)
@@ -191,7 +220,6 @@ func runTests() {
     verifyPoll([ready, WindowScan()], expected: .missed("未确认按钮点击成功"), clicks: 1, succeeds: false)
 
     // 模拟连续三次未命中，再让同一会话的红旗消失并在 300 秒内重新出现。
-    let start = Date(timeIntervalSince1970: 1000)
     var retries = SessionRetries()
     func next(_ scan: WindowScan, _ seconds: TimeInterval) -> String? {
         retries.observe(scan)

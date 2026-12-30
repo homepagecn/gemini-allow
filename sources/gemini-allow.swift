@@ -29,7 +29,9 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
     exit(0)
 }
 
-let targetBundleIds = ["com.google.GeminiMacOS", "com.google.GeminiMacOS.launcher"]
+let geminiBundleID = "com.google.GeminiMacOS"
+let launcherBundleID = "com.google.GeminiMacOS.launcher"
+let targetBundleIds = [geminiBundleID, launcherBundleID]
 let home = NSHomeDirectory()
 let stopPath = home + "/.gemini-allow.STOP"
 let logPath = home + "/Library/Logs/gemini-allow.log"
@@ -121,6 +123,7 @@ func actionLabel(_ name: String) -> String {
 struct ApprovalGroup {
     var deny = false
     var dontAllow = false
+    var cancel = false
     var chatLabel: String?
     var remoteNetwork = false
 
@@ -129,6 +132,7 @@ struct ApprovalGroup {
             let label = actionLabel(text)
             guard id == "tab_stop_" + label else { return }
             if ["拒绝", "拒絕", "Deny", "Reject"].contains(label) { deny = true }
+            if ["取消", "Cancel"].contains(label) { cancel = true }
             if ["不允许", "不允許", "Don’t allow", "Don't allow", "Don’t Allow", "Don't Allow"].contains(label) {
                 dontAllow = true
             }
@@ -157,7 +161,12 @@ func approvalGroup(_ siblings: [AXUIElement]) -> ApprovalGroup {
     return group
 }
 
-enum ApprovalDecision { case ignore, press, manualRemoteNetwork }
+enum ManualReason: String {
+    case remoteNetwork = "远程联网授权需手动确认"
+    case cancelAllow = "「取消 / 允许」卡片需手动确认"
+}
+
+enum ApprovalDecision: Equatable { case ignore, press, manual(ManualReason) }
 
 // 先筛选文字，只有候选按钮才发起额外的辅助功能查询。
 func approvalDecision(name: String, id: @autoclosure () -> String, enabled: @autoclosure () -> Bool,
@@ -172,15 +181,19 @@ func approvalDecision(name: String, id: @autoclosure () -> String, enabled: @aut
     let peers = group()
     if isChat {
         guard id() == "tab_stop_" + label, peers.deny || peers.dontAllow else { return .ignore }
-        if peers.remoteNetwork && !remoteNetworkAllowed { return .manualRemoteNetwork }
+        if peers.remoteNetwork && !remoteNetworkAllowed { return .manual(.remoteNetwork) }
         return .press
     }
     // 即使普通按钮在遍历顺序中排在前面，也不对同一张卡片重复点击。
     if let chat = peers.chatLabel, actions.contains(chat) || peers.remoteNetwork { return .ignore }
     if chatActions.contains(where: name.contains) { return .ignore }
+    // 文件夹访问等请求使用“取消”而非“拒绝”。提示用户处理，不放宽自动点击条件。
+    if peers.cancel && !peers.deny && ["允许", "Allow"].contains(label) && id() == "tab_stop_" + label {
+        return .manual(.cancelAllow)
+    }
     if isShort && (id() != "tab_stop_" + name || !peers.deny) { return .ignore }
     // 标题已加载而对话授权按钮尚未出现时，也不能退回到普通“允许”。
-    if peers.remoteNetwork { return .manualRemoteNetwork }
+    if peers.remoteNetwork { return .manual(.remoteNetwork) }
     return .press
 }
 
@@ -226,6 +239,24 @@ func attrWithError(_ el: AXUIElement, _ key: String) -> (CFTypeRef?, AXError) {
     var v: CFTypeRef?
     let err = AXUIElementCopyAttributeValue(el, key as CFString, &v)
     return (err == .success ? v : nil, err)
+}
+
+// macOS 可以单独授权 Gemini 主程序。可选的 Mini Chat 被拒绝时只暂停查询它。
+struct WindowAccess {
+    enum Outcome { case windows([AXUIElement]), launcherDenied, geminiDenied }
+    private var retryLauncherAt = Date.distantPast
+
+    mutating func read(_ bundleID: String, at now: Date,
+                       query: () -> (CFTypeRef?, AXError)) -> Outcome {
+        if bundleID == launcherBundleID && now < retryLauncherAt { return .windows([]) }
+        let (value, error) = query()
+        if error == .apiDisabled {
+            guard bundleID == launcherBundleID else { return .geminiDenied }
+            retryLauncherAt = now.addingTimeInterval(60)
+            return .launcherDenied
+        }
+        return .windows(value as? [AXUIElement] ?? [])
+    }
 }
 
 func attr(_ el: AXUIElement, _ key: String) -> CFTypeRef? {
@@ -274,7 +305,7 @@ struct SidebarSession {
 
 struct WindowScan {
     var allowButtons: [(AXUIElement, String)] = []
-    var manualRemoteNetwork = false
+    var manualReason: ManualReason?
     var sidebarSessions: [SidebarSession] = []
     var device = DeviceScope.unmarked
 
@@ -496,7 +527,7 @@ func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
                                             enabled: (attr(el, "AXEnabled") as? Bool) != false,
                                             group: approvalGroup(siblings)) {
                     case .press: result.allowButtons.append((el, name))
-                    case .manualRemoteNetwork: result.manualRemoteNetwork = true
+                    case let .manual(reason): result.manualReason = reason
                     case .ignore: break
                     }
                 }
@@ -558,7 +589,7 @@ func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
 
 // 防重复点击：同一按钮 1 秒内只点一次。
 var lastPress: [String: Date] = [:]
-var lastRemoteSkipLog: [String: Date] = [:]
+var lastSkipLog: [String: Date] = [:]
 // 带旗会话上次尝试状态（时间和连续未命中次数，避免用量限额等无按钮会话频繁空跳）。
 struct SessionAttempt {
     var lastTime: Date
@@ -698,7 +729,7 @@ func checkAfterJump(scan: (Int) -> WindowScan?, approve: ([(AXUIElement, String)
         guard let current = scan(delayMs) else { return .interrupted }
         device.updateAfterJump(current.device)
         if case let .remote(name) = device { return .remote(name) }
-        if current.manualRemoteNetwork { return .missed("远程联网授权需手动确认") }
+        if let reason = current.manualReason { return .missed(reason.rawValue) }
         guard device.mayApprove, !current.allowButtons.isEmpty else { continue }
         attempted = true
         if approve(current.allowButtons) { return .pressed }
@@ -754,29 +785,44 @@ if !AXIsProcessTrusted() {
     try? FileManager.default.removeItem(atPath: promptMarkerPath)
 }
 
-func targetApps() -> [NSRunningApplication] {
-    var apps: [NSRunningApplication] = []
+var windowAccess = WindowAccess()
+func targetWindows() -> [(pid_t, [AXUIElement])] {
+    var targets: [(pid_t, [AXUIElement])] = []
     for bid in targetBundleIds {
-        apps.append(contentsOf: NSRunningApplication.runningApplications(withBundleIdentifier: bid))
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid) {
+            let pid = app.processIdentifier
+            let result = windowAccess.read(bid, at: Date()) {
+                let ax = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(ax, 2.0)
+                return attrWithError(ax, "AXWindows")
+            }
+            switch result {
+            case let .windows(wins):
+                targets.append((pid, wins))
+            case .launcherDenied:
+                log("SKIP[GeminiAppLauncher] Mini Chat 未授权（kAXErrorAPIDisabled），不影响 Gemini 主窗口")
+            case .geminiDenied:
+                log("WAIT Gemini 主程序拒绝辅助功能访问（kAXErrorAPIDisabled），请将 gemini-allow 对 Gemini 的权限设为「始终」")
+                if probe { exit(1) }
+                restartSelf(after: 15)
+            }
+        }
     }
-    return apps
+    return targets
 }
 
 if probe {
     log("PROBE：本机=[\(localComputerName)] 仅限本机=\(onlyCurrentComputer) 对话内远程联网=\(allowChatRemoteNetwork)")
     let t0 = Date()
-    for app in targetApps() {
-        let ax = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(ax, 2.0)
-        guard let wins = attr(ax, "AXWindows") as? [AXUIElement] else { continue }
+    for (_, wins) in targetWindows() {
         for (idx, w) in wins.enumerated() {
             let scan = scanWindow(w, collectFlags: true)
             if case let .remote(remote) = scan.device {
                 log("  🖥️ 窗口#\(idx + 1): 非本机任务（设备=[\(remote)]，自动允许已拦截）")
             } else if scan.device == .unresolved {
                 log("  ⏸ 窗口#\(idx + 1): 设备归属未确认（暂缓自动批准）")
-            } else if scan.manualRemoteNetwork {
-                log("  ⏸ 窗口#\(idx + 1): 远程联网授权需手动确认（ALLOW_CHAT_REMOTE_NETWORK=0）")
+            } else if let reason = scan.manualReason {
+                log("  ⏸ 窗口#\(idx + 1): \(reason.rawValue)")
             } else {
                 log("  💻 窗口#\(idx + 1): 本机任务（允许自动批准）")
             }
@@ -789,7 +835,7 @@ if probe {
                 log("  🚩 \(item.title.prefix(50))\(selTag)\(location)")
             }
             for (_, t) in scan.allowButtons {
-                let actionTag = scan.device.mayApprove && !scan.manualRemoteNetwork ? "✅ 允许按钮" : "⏭️ 已拦截按钮"
+                let actionTag = scan.device.mayApprove && scan.manualReason == nil ? "✅ 允许按钮" : "⏭️ 已拦截按钮"
                 log("  \(actionTag): \(t.prefix(50))")
             }
         }
@@ -815,39 +861,31 @@ while true {
         if remoteSessions.count > 128 {
             remoteSessions = remoteSessions.filter { now.timeIntervalSince($0.value.detectedAt) < TimeInterval(remoteSkipSec) }
         }
-        for app in targetApps() {
-            let pid = app.processIdentifier
-            let ax = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(ax, 2.0)
-            let (winsVal, winErr) = attrWithError(ax, "AXWindows")
-            if winErr == .apiDisabled {
-                log("WAIT 运行期间辅助功能权限失效（kAXErrorAPIDisabled），将于 15s 后重启进程重检")
-                restartSelf(after: 15)
-            }
-            guard let wins = winsVal as? [AXUIElement] else { continue }
+        for (pid, wins) in targetWindows() {
             for w in wins {
                 let scan = scanWindow(w, collectFlags: true)
                 // 即使当前没有任何红旗，也要处理已消失的标记。
                 retries.observe(scan)
 
                 // 1) 当前会话若属于非当前电脑 → 绝不点击允许按钮，并把当前选中的带旗项记入远程跳过缓存。
-                if !scan.device.mayApprove || scan.manualRemoteNetwork {
+                if !scan.device.mayApprove || scan.manualReason != nil {
                     let skip: String
                     if case let .remote(remote) = scan.device {
                         skip = "SKIP[当前-非本机] 设备=[\(remote)]"
                         if let active = scan.activeSession, active.flagged {
                             remoteSessions[active.key] = RemoteSessionEntry(device: remote, detectedAt: now)
                         }
-                    } else if scan.manualRemoteNetwork {
-                        skip = "SKIP[当前-远程联网授权需手动确认]"
+                    } else if let reason = scan.manualReason {
+                        skip = "SKIP[当前-\(reason.rawValue)]"
                     } else {
                         skip = "SKIP[当前-设备归属未确认]"
                     }
-                    if !scan.allowButtons.isEmpty || scan.manualRemoteNetwork {
+                    let count = scan.allowButtons.count + (scan.manualReason == nil ? 0 : 1)
+                    if count > 0 {
                         let skipKey = "\(pid)|\(skip)"
-                        if lastRemoteSkipLog[skipKey].map({ now.timeIntervalSince($0) >= 30.0 }) ?? true {
-                            lastRemoteSkipLog[skipKey] = now
-                            log("\(skip) 本机=[\(localComputerName)] 跳过 \(scan.allowButtons.count + (scan.manualRemoteNetwork ? 1 : 0)) 个按钮")
+                        if lastSkipLog[skipKey].map({ now.timeIntervalSince($0) >= 30.0 }) ?? true {
+                            lastSkipLog[skipKey] = now
+                            log("\(skip) 本机=[\(localComputerName)] 跳过 \(count) 个按钮")
                         }
                     }
                 } else if !scan.allowButtons.isEmpty {
