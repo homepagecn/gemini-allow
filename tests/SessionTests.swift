@@ -177,6 +177,15 @@ func runTests() {
     verifyPoll([WindowScan(allowButtons: [(element, chat)], device: .remote("Other"))],
                expected: .remote("Other"), clicks: 0)
     verifyPoll([WindowScan(allowButtons: [(element, chat)], device: .local)], expected: .pressed, clicks: 1)
+    // 开启本机会话的远程联网授权后，设备归属仍须独立判断。
+    let networkButtons = labels.filter { decision($0, networkGroup, network: true) == .press }
+    check(networkButtons == [chat], "远程联网卡仅选择对话授权")
+    let networkCard = networkButtons.map { (element, $0) }
+    verifyPoll([WindowScan(allowButtons: networkCard, device: .unmarked)], expected: .pressed, clicks: 1)
+    verifyPoll([WindowScan(allowButtons: networkCard, device: .remote("Other"))],
+               expected: .remote("Other"), clicks: 0)
+    verifyPoll([WindowScan(allowButtons: networkCard, device: .unresolved)],
+               expected: .missed("设备归属未确认"), clicks: 0)
     verifyPoll([WindowScan(), nil, ready], expected: .interrupted, clicks: 0)
     verifyPoll([WindowScan()], expected: .missed("未发现允许按钮"), clicks: 0)
     verifyPoll([ready, WindowScan()], expected: .missed("未确认按钮点击成功"), clicks: 1, succeeds: false)
