@@ -41,12 +41,14 @@ gemini-allow/
 │   ├── build.sh                     # 编译并签名 Swift 源码
 │   ├── install.sh                   # 一键安装部署服务与插件
 │   ├── setup-cert.sh                # 本地持久化自签名证书初始化
+│   ├── switch-to-gemini-allow.sh    # 停用 GeminiAutoConsent 并启动本服务
 │   ├── test.sh                      # 运行离线回归测试
 │   └── uninstall.sh                 # 一键卸载清理
 ├── sources/
 │   └── gemini-allow.swift           # 核心守护进程源码
 ├── tests/
-│   └── SessionTests.swift           # 模拟设备、侧栏和审批卡片
+│   ├── SessionTests.swift           # 模拟设备、侧栏和审批卡片
+│   └── switch-service.sh            # 隔离测试服务切换流程
 └── swiftbar/
     └── gemini-allow.5s.sh           # SwiftBar 菜单栏状态监控插件
 ```
@@ -57,11 +59,22 @@ gemini-allow/
 
 ### 1. 克隆仓库
 ```bash
-git clone https://github.com/HibernalGlow/gemini-allow.git
+git clone https://github.com/homepagecn/gemini-allow.git
 cd gemini-allow
 ```
 
-### 2. 执行一键安装
+### 2. 安装或切换服务
+
+**从 GeminiAutoConsent 切换**时，在当前 Mac 的桌面用户下执行以下命令，无需 `sudo`。
+
+```bash
+./scripts/switch-to-gemini-allow.sh
+```
+
+脚本会停用 GeminiAutoConsent 的登录自启，停止当前用户的旧进程，保留原程序、规则和日志。确认旧服务退出后，脚本会启用并启动 `gemini-allow`，清除 `~/.gemini-allow.STOP`，最后用 `--probe` 检查辅助功能授权。重复执行会保留正在运行的进程。若二进制或 LaunchAgent 配置缺失，脚本会调用下方安装脚本。首次使用若提示探测失败，请完成第 3 步后重新执行切换脚本。
+
+**仅安装本服务**时执行以下命令。它不会停用其他自动确认工具。
+
 ```bash
 ./scripts/install.sh
 ```
@@ -149,12 +162,10 @@ test -e "$support/PAUSED" && echo 'GeminiAutoConsent 已暂停'
 grep '已自动点击' "$support/logs/consent.log" | tail -5 | cut -d '|' -f1
 ```
 
-如果只保留 `gemini-allow`，可对使用默认服务名安装的 GeminiAutoConsent 执行以下操作。先禁用登录自启，再停止当前进程，避免 `KeepAlive` 将它重新拉起。程序、规则和日志都会保留。
+如果只保留 `gemini-allow`，运行 `./scripts/switch-to-gemini-allow.sh`。可用以下命令核对切换结果。
 
 ```bash
 domain="gui/$(id -u)"
-launchctl disable "$domain/local.gemini.autoconsent"
-launchctl bootout "$domain/local.gemini.autoconsent"
 launchctl print-disabled "$domain" | grep -F 'local.gemini.autoconsent'
 launchctl print "$domain/local.gemini-allow" | grep -E 'state =|pid ='
 ```

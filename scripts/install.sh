@@ -56,9 +56,7 @@ if [ "$SWIFTBAR_INSTALLED" -eq 0 ]; then
     echo "未检测到已存在的 SwiftBar 插件目录。如果使用 SwiftBar，可手动链接 swiftbar/gemini-allow.5s.sh 到插件目录。"
 fi
 
-echo "=== [5/5] 检查 macOS 辅助功能 (Accessibility) 权限 ==="
-# 快速探测权限
-IS_TRUSTED=$(swift -e 'import Cocoa; print(AXIsProcessTrusted())' 2>/dev/null || echo "false")
+echo "=== [5/5] 配置 macOS 辅助功能 (Accessibility) 权限 ==="
 
 echo ""
 echo "================================================================="

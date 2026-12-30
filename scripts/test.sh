@@ -10,3 +10,5 @@ cp "$ROOT_DIR/sources/gemini-allow.swift" "$work/main.swift"
 xcrun swiftc -swift-version 5 -warnings-as-errors -D TESTING \
     "$work/main.swift" "$ROOT_DIR/tests/SessionTests.swift" -o "$work/tests"
 "$work/tests"
+
+"$ROOT_DIR/tests/switch-service.sh"
