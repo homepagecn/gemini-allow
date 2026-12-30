@@ -637,6 +637,11 @@ while true {
                 log("FLAG 跳转 [\(target.key.prefix(50))]")
                 let jr = AXUIElementPerformAction(target.el, "AXPress" as CFString)
                 log("  跳转 AXPress -> \(jr == .success ? "ok" : "err(\(jr.rawValue))")")
+                guard jr == .success else {
+                    let newMiss = (sessionAttempts[target.key]?.missCount ?? 0) + 1
+                    sessionAttempts[target.key] = SessionAttempt(lastTime: Date(), missCount: newMiss)
+                    continue
+                }
 
                 // 3) 渐进等待并重扫该窗口正文与顶栏设备标识；一旦发现是非当前电脑的任务立即终止并缓存跳过。
                 let waitDelaysMs: [Int] = [max(switchWaitMs, 400), 700, 900, 1100]
@@ -655,7 +660,7 @@ while true {
                     }
                 }
 
-                var restoreTag: String? = nil
+                let restoreTag: String
                 if let remote = skippedRemote {
                     remoteSessions[target.key] = RemoteSessionEntry(device: remote, detectedAt: Date())
                     sessionAttempts.removeValue(forKey: target.key)
@@ -670,11 +675,13 @@ while true {
                     }
                     restoreTag = "批准后切回"
                 } else {
-                    let prevMiss = sessionAttempts[target.key]?.missCount ?? 0
-                    sessionAttempts[target.key] = SessionAttempt(lastTime: Date(), missCount: prevMiss + 1)
+                    let newMiss = (sessionAttempts[target.key]?.missCount ?? 0) + 1
+                    sessionAttempts[target.key] = SessionAttempt(lastTime: Date(), missCount: newMiss)
+                    log("  MISS 未发现允许按钮 [\(target.key.prefix(50))]（冷却 \(Int(retryInterval(for: newMiss)))s）")
+                    restoreTag = "未命中切回"
                 }
 
-                if returnToPreviousSession, let tag = restoreTag, let prev = previousSession {
+                if returnToPreviousSession, let prev = previousSession {
                     var br = AXUIElementPerformAction(prev.el, "AXPress" as CFString)
                     if br != .success {
                         let fallbackScan = scanWindow(w, collectFlags: true)
@@ -684,7 +691,7 @@ while true {
                             br = AXUIElementPerformAction(matched.el, "AXPress" as CFString)
                         }
                     }
-                    log("  BACK[\(tag)] [\(prev.key.prefix(50))] -> \(br == .success ? "ok" : "err(\(br.rawValue))")")
+                    log("  BACK[\(restoreTag)] [\(prev.key.prefix(50))] -> \(br == .success ? "ok" : "err(\(br.rawValue))")")
                     if br == .success {
                         Thread.sleep(forTimeInterval: TimeInterval(max(switchWaitMs, 500)) / 1000.0)
                     }
