@@ -12,9 +12,10 @@ AUTO_APPROVE_ALL=0
 # 自定义特征仍按子串匹配，请避免使用可能出现在聊天正文中的通用词。
 ALLOW_NEEDLE=在此对话中允许|Allow for this chat|在這個對話中允許|允許此對話使用|允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return
 
-# 未启用全自动模式时，设为 1 会自动同意对话内使用可联网的远程电脑。
+# 默认自动点击本机会话中远程联网请求的“在此对话中允许”。关闭全自动模式后，设为 0 可改为手动确认。
+# Gemini 可能使用来自本机的对话信息访问网络，并在远程电脑上保存文件和代码。
 # 该选项不改变 ONLY_CURRENT_COMPUTER 对绑定其他 Mac 的会话的限制。
-ALLOW_CHAT_REMOTE_NETWORK=0
+ALLOW_CHAT_REMOTE_NETWORK=1
 
 # 任务/会话列表项中表示"需要注意 / 待批准"的红色旗帜标记文本（AX 描述包含此词即视为带旗）。
 FLAG_NEEDLE=需要注意|Needs attention|需要處理

@@ -43,7 +43,7 @@ let probe = CommandLine.arguments.contains("--probe")
 // 默认值，实际从 ~/.gemini-allow.conf 读取；改配置不必重编译。支持用 `|` 分隔多个匹配特征。
 var allowNeedleRaw = "在此对话中允许|Allow for this chat|在這個對話中允許|允許此對話使用|允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return"
 var autoApproveAll = false
-var allowChatRemoteNetwork = false
+var allowChatRemoteNetwork = true
 var flagNeedleRaw = "需要注意|Needs attention|需要處理"
 var sessionRetrySec = 60
 var remoteSkipSec = 1800
@@ -53,8 +53,7 @@ var onlyCurrentComputer = true
 var returnToPreviousSession = true
 var configuredComputerName = ""
 let confPath = home + "/.gemini-allow.conf"
-#if !TESTING
-if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
+func applyConfiguration(_ conf: String) {
     for raw in conf.split(separator: "\n") {
         let line = raw.trimmingCharacters(in: .whitespaces)
         if line.isEmpty || line.hasPrefix("#") { continue }
@@ -82,6 +81,10 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
             default: break
         }
     }
+}
+#if !TESTING
+if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
+    applyConfiguration(conf)
 }
 #endif
 
@@ -841,7 +844,11 @@ if probe {
             } else if scan.device == .unresolved {
                 log("  ⏸ 窗口#\(idx + 1): 设备归属未确认（暂缓自动批准）")
             } else if let reason = scan.manualReason {
-                log("  ⏸ 窗口#\(idx + 1): \(reason.rawValue)")
+                var detail = reason.rawValue
+                if reason == .remoteNetwork {
+                    detail += allowChatRemoteNetwork ? "（缺少可用的对话授权按钮）" : "（ALLOW_CHAT_REMOTE_NETWORK=0）"
+                }
+                log("  ⏸ 窗口#\(idx + 1): \(detail)")
             } else {
                 log("  💻 窗口#\(idx + 1): 本机任务（允许自动批准）")
             }

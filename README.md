@@ -57,6 +57,8 @@ gemini-allow/
 
 ## 快速安装
 
+> **默认授权范围**　服务会对本机会话的远程联网请求自动点击“在此对话中允许”。Gemini 可以使用来自本机的对话信息访问网络，并在远程电脑上保存文件和代码。服务跳过绑定其他 Mac 的会话。若希望手动确认远程联网请求，请在 `~/.gemini-allow.conf` 中将 `AUTO_APPROVE_ALL` 和 `ALLOW_CHAT_REMOTE_NETWORK` 都设为 `0`。
+
 ### 1. 克隆仓库
 ```bash
 git clone https://github.com/homepagecn/gemini-allow.git
@@ -156,7 +158,7 @@ grep -E 'START|WAIT |PAUSED|RESUME|FLAG 跳转|AXPress|AXSelectedRows|已核实|
 | `MISS 无法确认跳转` | 没有核实目标会话已选中，跳过本轮审批。默认连续失败后分别等待 60、120、300 秒再试。 |
 | `SKIP[跳转后-非本机]` | 识别到其他电脑，默认 30 分钟内不再自动跳入。可对照日志里的设备名和 Gemini 的设备标记。 |
 | `设备归属未确认` | 检测到设备控件，但没有读到可靠名称。服务暂缓确认，按普通重试间隔复查，不写入远程设备缓存。 |
-| `远程联网授权需手动确认` | 卡片提示 Gemini 会在远程电脑执行任务。默认留给用户决定，服务也会跳过同卡的“允许一次”。 |
+| `远程联网授权需手动确认` | 配置关闭了自动联网授权，或卡片缺少可用的“在此对话中允许”按钮。服务不会改点“允许一次”。 |
 | `目标不再选中` | 处理期间选中项改变或无法核实。服务停止本轮审批和切回，避免打断手动切换。 |
 | `MISS 未发现允许按钮` | 跳转后多次扫描仍未匹配到可点击的确认按钮。检查会话是否在等待其他操作。 |
 | `CLEAR 红旗已消失` | 本次检查中看到目标会话的红旗消失，未命中不计入冷却。这条记录不能证明服务点击了按钮。 |
@@ -167,18 +169,19 @@ grep -E 'START|WAIT |PAUSED|RESUME|FLAG 跳转|AXPress|AXSelectedRows|已核实|
 
 #### 在本机发起的任务为什么还要手动确认？
 
-`ONLY_CURRENT_COMPUTER` 检查会话是否绑定了其他 Mac。关闭全自动模式时，`ALLOW_CHAT_REMOTE_NETWORK` 单独控制 Gemini 请求在可联网的远程电脑上运行任务时的对话授权。即使会话由本机发起，也可能出现第二种请求。看到 `SKIP[当前-远程联网授权需手动确认]` 时，仅重启服务或等待冷却结束都不会批准这张卡。
+`ONLY_CURRENT_COMPUTER` 检查会话是否绑定了其他 Mac。关闭全自动模式时，`ALLOW_CHAT_REMOTE_NETWORK` 单独控制 Gemini 请求在可联网的远程电脑上运行任务时的对话授权。这两个选项默认都开启。看到 `SKIP[当前-远程联网授权需手动确认]` 时，仅重启服务或等待冷却结束都不会批准这张卡。
 
 如果只想在本机执行，选择“不允许”，然后要求 Gemini 仅使用本机工具。若愿意授权远程执行，可按需选择“允许一次”或“在此对话中允许”。这两种选择都涉及远程执行，区别在于授权范围。
 
-如需自动批准本机会话的远程联网请求，同时继续拦截绑定其他 Mac 的任务，在 `~/.gemini-allow.conf` 中使用以下组合。确认 `ALLOW_NEEDLE` 包含“在此对话中允许”，保存后重启服务。
+安装脚本保留已有配置。未启用全自动模式时，旧配置显式设置的 `ALLOW_CHAT_REMOTE_NETWORK=0` 仍然有效。**旧配置未写该项时，升级后会使用新的默认值 `1`。** 要采用仓库默认策略，请在 `~/.gemini-allow.conf` 中使用以下组合，并确认 `ALLOW_NEEDLE` 包含“在此对话中允许”，保存后重启服务。
 
 ```ini
+AUTO_APPROVE_ALL=0
 ONLY_CURRENT_COMPUTER=1
 ALLOW_CHAT_REMOTE_NETWORK=1
 ```
 
-启用后，Gemini 可以在远程电脑上使用来自这台 Mac 的对话信息访问网络，并在远端保存文件和代码。服务根据 Gemini 的设备标记判断归属，没有设备标记的会话按本机处理。可用 `~/.local/bin/gemini-allow --probe` 核对两个开关是否均为 `true`。
+服务根据 Gemini 的设备标记判断归属，没有设备标记的会话按本机处理。可用 `~/.local/bin/gemini-allow --probe` 查看生效的授权范围。如果联网卡片只提供“允许一次”，默认模式会留给你手动确认，全自动模式会选择该按钮。
 
 #### 已核实跳转，却反复出现 `MISS`
 
@@ -218,9 +221,9 @@ AUTO_APPROVE_ALL=0
 # 保留快捷键后缀以兼容旧版。新版会从这些配置项中提取对应动作，再校验按钮标识和同组拒绝按钮。
 ALLOW_NEEDLE=在此对话中允许|Allow for this chat|在這個對話中允許|允許此對話使用|允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return
 
-# 对话授权涉及可联网的远程电脑时，默认留给用户确认。设为 1 会自动同意这类授权。
+# 默认自动点击本机会话中远程联网请求的“在此对话中允许”。设为 0 可改为手动确认。
 # 该选项不改变 ONLY_CURRENT_COMPUTER 对绑定其他 Mac 的会话的限制。
-ALLOW_CHAT_REMOTE_NETWORK=0
+ALLOW_CHAT_REMOTE_NETWORK=1
 
 # 待办/异常会话标记
 FLAG_NEEDLE=需要注意|Needs attention|需要處理

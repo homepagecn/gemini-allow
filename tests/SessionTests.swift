@@ -18,8 +18,8 @@ func runTests() {
         return result
     }
     func decision(_ name: String, _ peers: ApprovalGroup, id: String? = nil, enabled: Bool = true,
-                  network: Bool = false, actions: Set<String> = configuredActions,
-                  automatic: Bool = false) -> ApprovalDecision {
+                  network: Bool = allowChatRemoteNetwork, actions: Set<String> = configuredActions,
+                  automatic: Bool = autoApproveAll) -> ApprovalDecision {
         approvalDecision(name: name, id: id ?? "tab_stop_" + name, enabled: enabled,
                          group: peers, actions: actions, remoteNetworkAllowed: network, automatic: automatic)
     }
@@ -32,7 +32,7 @@ func runTests() {
     check(decision("允许", group(["拒绝", "允许"])) == .press, "原有普通卡片仍可用")
     let folder = group(["取消", "允许"])
     check(decision("允许", folder) == .manual(.cancelAllow), "文件夹访问卡需要手动处理")
-    check(decision("允许", folder, network: true) == .manual(.cancelAllow), "远程联网选项不改变文件夹访问权限")
+    check(decision("允许", folder, network: false) == .manual(.cancelAllow), "远程联网选项不改变文件夹访问权限")
     check(decision("允许", folder, id: "markdown") == .ignore, "同名正文不报告为授权卡")
     check(decision("Allow", group(["Cancel", "Allow"])) == .manual(.cancelAllow), "识别英文取消和允许")
     check(decision("允许，键盘快捷键为 Command Return", folder, id: "tab_stop_允许") == .manual(.cancelAllow),
@@ -55,9 +55,31 @@ func runTests() {
     }
     var networkGroup = chatGroup
     networkGroup.inspect(role: "AXHeading", text: "Let Gemini run this task on a remote computer with network access?")
-    check(decision(chat, networkGroup) == .manual(.remoteNetwork), "单独识别远程联网风险提示")
+    check(!autoApproveAll && onlyCurrentComputer && allowChatRemoteNetwork, "无配置时仅限本机，默认开启远程联网对话授权，关闭全自动")
+    check(decision(chat, networkGroup) == .press, "默认批准本机会话的远程联网对话授权")
+    check(labels.allSatisfy { decision($0, networkGroup, actions: ["允许一次"]) != .press },
+          "旧动作列表未启用对话授权时不点击联网卡片")
+    applyConfiguration("ALLOW_CHAT_REMOTE_NETWORK=0")
+    check(onlyCurrentComputer && decision(chat, networkGroup) == .manual(.remoteNetwork), "保留旧配置的手动联网确认")
     check(decision("允许一次", networkGroup) == .ignore, "不能绕过远程联网提示改点允许一次")
-    check(decision(chat, networkGroup, network: true) == .press, "已配置的远程联网授权")
+    check(decision(chat, chatGroup) == .press, "关闭远程联网授权不影响本机权限卡")
+
+    applyConfiguration("AUTO_APPROVE_ALL=1")
+    check(decision(chat, networkGroup) == .press && decision("允许", folder) == .press,
+          "显式开启全自动时覆盖单独的联网设置并处理文件夹卡片")
+
+    // 将三个开关都设为默认值的反面，避免内置默认值掩盖模板缺项。
+    let defaultActions = allowNeedleRaw
+    applyConfiguration("ONLY_CURRENT_COMPUTER=0")
+    let template = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("config/gemini-allow.conf.example")
+    guard let example = try? String(contentsOf: template, encoding: .utf8) else {
+        preconditionFailure("无法读取安装模板 \(template.path)")
+    }
+    applyConfiguration(example)
+    check(!autoApproveAll && onlyCurrentComputer && allowChatRemoteNetwork, "安装模板与内置授权范围一致")
+    check(allowNeedleRaw == defaultActions, "安装模板与内置动作列表一致")
+    check(decision(chat, networkGroup) == .press, "安装模板开启远程联网对话授权")
     var loading = group(["允许一次", "拒绝"])
     loading.inspect(role: "AXStaticText", text: "允许 Gemini 在可联网的远程电脑上运行任务吗？")
     check(decision("允许一次", loading) == .manual(.remoteNetwork), "远程联网卡片尚在加载时不点击普通按钮")
@@ -246,9 +268,10 @@ func runTests() {
                expected: .remote("Other"), clicks: 0)
     verifyPoll([WindowScan(allowButtons: [(element, chat)], device: .local)], expected: .pressed, clicks: 1)
     // 开启本机会话的远程联网授权后，设备归属仍须独立判断。
-    let networkButtons = labels.filter { decision($0, networkGroup, network: true) == .press }
+    let networkButtons = labels.filter { decision($0, networkGroup) == .press }
     check(networkButtons == [chat], "远程联网卡仅选择对话授权")
     let networkCard = networkButtons.map { (element, $0) }
+    verifyPoll([WindowScan(allowButtons: networkCard, device: .local)], expected: .pressed, clicks: 1)
     verifyPoll([WindowScan(allowButtons: networkCard, device: .unmarked)], expected: .pressed, clicks: 1)
     verifyPoll([WindowScan(allowButtons: networkCard, device: .remote("Other"))],
                expected: .remote("Other"), clicks: 0)
